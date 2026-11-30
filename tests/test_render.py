@@ -238,6 +238,11 @@ def test_header_counts_and_skips() -> None:
     assert "2 files skipped" in lines[1]
 
 
+def test_one_unreadable_file_is_one_notice() -> None:
+    lines = screen(replace(SNAPSHOT, skipped=1, notices=("files skipped: 1 unreadable",)))
+    assert lines[1] == "! files skipped: 1 unreadable" and lines[2] == ""
+
+
 def test_incomplete_coverage_and_every_notice_are_shown() -> None:
     lines = screen(replace(SNAPSHOT, incomplete=True, notices=("claude is missing", "other")))
     top = "\n".join(lines[: lines.index("")])
@@ -352,3 +357,32 @@ def test_explanation_names_the_users_call_and_keeps_the_rules_view() -> None:
     assert "The rules say decide, because Nadia Osei asks for a decision" in text
     assert "Protected" in text and "Suspicious" not in text
     assert "Suspicious: it could be posing as something it is not." in explain(ENTRIES[3])
+
+
+def subject_only(kind: Kind = "decide", reason: str = "approval") -> Entry:
+    asked = message("Alice Moreau", "Can you approve the proof?", "Thanks, Alice", 3 * H)
+    later = message("Bob Lind", "Re: Can you approve the proof?", "The van is full.", H)
+    return entry("a", kind, reason, asked, "", later)
+
+
+def test_explanation_names_the_person_whose_subject_asks() -> None:
+    text = explain(subject_only())
+    assert "from Alice Moreau" in text and "decide, because Alice Moreau asks" in text
+    assert "Bob" not in text
+    assert "Alice Moreau" in section(only(subject_only()), "NEEDS YOU")[0]
+
+
+def test_explanation_names_who_asked_when_the_answer_is_the_newest_message() -> None:
+    text = explain(subject_only("fyi", "answered"))
+    assert "from Alice Moreau" in text and "Alice Moreau's request already" in text
+
+
+def test_the_winning_subject_outranks_another_persons_body_question() -> None:
+    shown = subject_only()
+    bob = shown.conversation.messages[1]
+    asks = Evidence("question", bob.id, "body", 0, 16, bob.body[:16])
+    both = replace(shown.decision, evidence=(*shown.decision.evidence, asks))
+    asked = replace(shown, decision=both, baseline=both)
+    assert "because Alice Moreau asks" in explain(asked)
+    head, *under = section(only(asked), "NEEDS YOU")
+    assert "Alice Moreau" in head and not any(line.startswith("  ?") for line in under)

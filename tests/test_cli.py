@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from inboxview.model import Conversation, Decision, Entry, Evidence, Message, Snapshot, Span, Today
+from inboxview.state import StateError, UnknownLetterError, UnreadableError
 
 try:
     import inboxview.app
@@ -185,11 +186,25 @@ def test_explain_shows_the_evidence(backstage: Backstage, run: Run) -> None:
     assert code == 0 and "decide, because Nadia Osei" in out and f"“{ASK}”" in out
 
 
-def test_unknown_letters_are_usage_errors(backstage: Backstage, run: Run) -> None:
-    assert run("explain", "z", *BOX)[:2] == (2, "")
-    backstage.answer = KeyError("z")
+def test_unknown_letters_are_usage_errors(
+    backstage: Backstage, run: Run, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "_state_path", lambda root, home: home / "x.json")
+    monkeypatch.setattr(cli, "_read", lambda path: None)
+    (tmp_path / "state").mkdir()
+    hint = "no conversation 'z'; the mailbox could not be read completely"
+    for command in ("explain", "draft"):
+        code, out, err = run(command, "z", *BOX, *(("--body", "x") if command == "draft" else ()))
+        assert (code, out, err) == (2, "", f"inboxview: {hint}\n")
+    backstage.answer = UnknownLetterError("no conversation 'z' was found")
     code, out, err = run("done", "z", *BOX)
-    assert (code, out) == (2, "") and "no conversation z" in err
+    assert (code, out, err) == (2, "", "inboxview: no conversation 'z' was found\n")
+
+
+def test_a_refused_call_says_why_in_the_states_own_words(backstage: Backstage, run: Run) -> None:
+    for failure in (UnreadableError("not every message"), StateError("look again")):
+        backstage.answer = failure
+        assert run("done", "c", *BOX) == (1, "", f"inboxview: {failure}\n")
 
 
 @pytest.mark.parametrize("failure", [OSError("no mailbox"), TimeoutError("busy"), KeyError("bug")])
@@ -222,6 +237,8 @@ def test_error_text_cannot_reach_the_terminal_raw(backstage: Backstage, run: Run
         ("--demo", *BOX),
         ("done", "c", "--json", *BOX),
         ("eval", "--json"),
+        ("list", "c", *BOX),
+        ("list", "--watch", *BOX),
         ("triage", "--backend", "nonsense", *BOX),
         ("--backend", "rules", *BOX),
     ],
@@ -262,6 +279,82 @@ def test_operational_eval_failure_is_one(
 
     monkeypatch.setattr(cli, "evaluate_dev", broken)
     assert run("eval")[0] == 1
+
+
+# ------------------------------------------------------------- a locked session
+
+
+@pytest.fixture
+def locked(backstage: Backstage, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.setenv("INBOXVIEW_LOCKED", "1")
+    monkeypatch.setenv("INBOXVIEW_MAILBOX", str(tmp_path / "box"))
+    monkeypatch.setenv("INBOXVIEW_ME", "sam@paper.example,two@paper.example")
+    return tmp_path
+
+
+OTHERS = [
+    ("--mailbox", "other"),
+    ("--mailbox=other",),
+    ("--mailbox", ""),
+    ("--me", "eve@else.example"),
+    ("--me", "sam@paper.example"),
+    ("--me", ""),
+    ("--state-dir", "other"),
+    ("--state-dir", ""),
+]
+VARIABLES = {
+    "--mailbox": "INBOXVIEW_MAILBOX",
+    "--me": "INBOXVIEW_ME",
+    "--state-dir": "INBOXVIEW_STATE_DIR",
+}
+
+
+@pytest.mark.parametrize("option", OTHERS)
+@pytest.mark.parametrize(
+    "command",
+    [(), ("triage",), ("list",), ("list", "--json"), ("explain", "c"), ("done", "c"), ("manager",)],
+)
+def test_a_locked_session_refuses_another_mailbox(
+    locked: Path, backstage: Backstage, run: Run, command: tuple[str, ...], option: tuple[str, ...]
+) -> None:
+    code, out, err = run(*command, *option)
+    flag = option[0].split("=")[0]
+    assert (code, out) == (2, "") and not backstage.calls
+    assert f"INBOXVIEW_LOCKED is set, so {flag} must be what {VARIABLES[flag]} says" in err
+
+
+def test_a_locked_session_takes_the_same_values_however_they_are_written(
+    locked: Path, backstage: Backstage, run: Run
+) -> None:
+    same = ("--mailbox", str(locked / "x" / ".." / "box"), "--state-dir", str(locked / "state"))
+    assert run(*same, "--me", "TWO@paper.example", "--me", "sam@paper.example")[0] == 0
+    ((root, options),) = backstage.calls
+    assert root == locked / "box" and options["state_home"] == locked / "state"
+    assert options["own"] == {"sam@paper.example", "two@paper.example"}
+
+
+@pytest.mark.parametrize("flag", VARIABLES)
+def test_a_locked_session_refuses_an_option_for_what_is_not_set(
+    locked: Path, run: Run, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    monkeypatch.delenv(VARIABLES[flag])
+    value = "sam@paper.example" if flag == "--me" else "."
+    code, _, err = run(flag, value)
+    assert code == 2 and f"so {flag} must be" in err
+
+
+@pytest.mark.parametrize("value", ["", "0"])
+def test_without_the_lock_the_options_replace_the_environment(
+    locked: Path, backstage: Backstage, run: Run, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("INBOXVIEW_LOCKED", value)
+    assert run("--mailbox", "other")[0] == 0 and backstage.calls[0][0].name == "other"
+
+
+def test_the_demos_own_commands_are_not_refused(locked: Path, backstage: Backstage) -> None:
+    given = cli.Setting(state_home=locked / "demo")
+    assert cli.main(["explain", "c", *BOX], given) == 0
+    assert backstage.calls[0][0].name == "box"
 
 
 # ------------------------------------------------------------- with the real packages
@@ -322,6 +415,155 @@ def test_done_explain_show_and_a_new_arrival(box: Path, run: Run) -> None:
 def test_a_letter_that_does_not_exist(box: Path, run: Run) -> None:
     for command in ("explain", "done", "show"):
         assert run(command, "zz")[0] == 2
+
+
+@pytest.fixture
+def joined(box: Path, run: Run) -> Path:
+    """Conversation b, which a later message made part of a."""
+    date = "Date: Thu, 15 Jan 2026 14:{}:00 +0000"
+    to = "To: sam@paper.example"
+    two = ("Subject: Van", date.format("10"), "Message-ID: <two@harbour.example>")
+    mail(box, "2.eml", to, *two, body="Could you bring the van?")
+    run()
+    both = "References: <one@harbour.example> <two@harbour.example>"
+    three = ("Subject: Re: Van", date.format("20"), "Message-ID: <three@harbour.example>", both)
+    mail(box, "3.eml", to, *three, body="Both of these, please.")
+    assert "b joined a" not in run()[1]
+    return box
+
+
+@real
+@pytest.mark.parametrize("letter", ["b", "B"])
+def test_every_command_takes_a_joined_letter_and_says_the_one_left(
+    joined: Path, run: Run, letter: str
+) -> None:
+    code, out, _ = run("explain", letter)
+    assert code == 0 and out.startswith("b joined a\na  ")
+    code, out, err = run("draft", letter, "--body", "Yes.")
+    assert code == 0 and out.startswith("To: nadia@") and err == "inboxview: b joined a\n"
+    for command, section in (("done", "CLEARED"), ("show", "NEEDS YOU")):
+        code, out, _ = run(command, letter)
+        said = f"b joined a. a is in {section}. See why: inboxview explain a\n"
+        assert (code, out) == (0, said)
+
+
+@real
+def test_the_letter_that_is_left_is_not_explained(joined: Path, run: Run) -> None:
+    assert run("explain", "a")[1].startswith("a  ")
+    assert run("draft", "a", "--body", "Yes.")[2] == ""
+    assert run("done", "a")[1].startswith("a is in CLEARED.")
+
+
+@real
+@pytest.mark.parametrize("command", ["explain", "done", "show", "draft"])
+def test_an_unknown_letter_says_when_the_scan_was_incomplete(
+    box: Path, run: Run, command: str
+) -> None:
+    more = ("--body", "x") if command == "draft" else ()
+    said = "inboxview: no conversation 'zz'"
+    assert run(command, "zz", *more) == (2, "", f"{said}\n")
+    (box / "bad.eml").write_bytes(b"x" * (1024 * 1024 + 1))
+    hint = "; the mailbox could not be read completely"
+    assert run(command, "zz", *more) == (2, "", f"{said}{hint}\n")
+
+
+@real
+def test_one_unreadable_file_is_mentioned_once(box: Path, run: Run) -> None:
+    (box / "bad.eml").write_bytes(b"x" * (1024 * 1024 + 1))
+    assert run()[1].count("skipped") == 1
+
+
+@real
+@pytest.mark.parametrize("as_json", [False, True])
+def test_list_has_the_headers_of_every_conversation_and_none_of_their_text(
+    box: Path, run: Run, as_json: bool
+) -> None:
+    quiet = ("Subject: Van hire " + "x" * 120, "Date: Thu, 15 Jan 2026 15:00:00 +0000")
+    mail(box, "2.eml", "To: sam@paper.example", *quiet, body="The garage is closed.")
+    run("done", "a")
+    code, out, err = run("list", *(["--json"] if as_json else []))
+    assert (code, err) == (0, "")
+    assert "approve" not in out and "garage" not in out
+    if as_json:
+        assert out.count("\n") == 1
+        listed = json.loads(out)
+        assert set(listed) == {"conversations", "notices"}
+        rows = [tuple(row.values()) for row in listed["conversations"]]
+        fields = ["letter", "who", "class", "age", "subject", "suspicious"]
+        assert all(list(row) == fields for row in listed["conversations"])
+        kinds = [(row[0], row[1], row[2], row[4]) for row in rows]
+    else:
+        lines = [line.split("  ") for line in out.splitlines() if not line.startswith("!")]
+        assert all(len(line) == 5 for line in lines)
+        kinds = [(line[0], line[1], line[2], line[4]) for line in lines]
+    who = "Nadia <nadia@harbour.example>"
+    assert kinds == [
+        ("a", who, "fyi", "Cover proof"),
+        ("b", who, "fyi", "Van hire " + "x" * 120),
+    ]
+
+
+def test_list_gives_the_age_the_flag_and_what_was_not_read(backstage: Backstage, run: Run) -> None:
+    flagged = replace(DECISION, suspicious=True)
+    shown = Entry(SNAPSHOT.entries[0].conversation, flagged, flagged)
+    backstage.answer = replace(SNAPSHOT, entries=(shown,))
+    skipped, partial, row = run("list", *BOX)[1].splitlines()
+    assert skipped == "! 3 files skipped" and partial.startswith("! incomplete")
+    assert row == ("c  Nadia Osei <nadia@harbour.example>  decide  2h  suspicious · Cover proof")
+    listed = json.loads(run("list", "--json", *BOX)[1])
+    assert listed["conversations"][0]["age"] == "2h" and listed["conversations"][0]["suspicious"]
+    assert listed["notices"] == [skipped[2:], partial[2:]]
+
+
+def test_an_empty_list_says_so(backstage: Backstage, run: Run) -> None:
+    backstage.answer = replace(SNAPSHOT, entries=(), skipped=0, incomplete=False)
+    assert run("list", *BOX) == (0, "no conversations\n", "")
+
+
+def test_nothing_in_a_header_reaches_the_terminal_raw_from_list(
+    backstage: Backstage, run: Run
+) -> None:
+    bad = replace(MESSAGE, from_header="Eve\x1b[2J\n[bold]x", subject="one\ntwo\x07  [red]three")
+    shown = replace(SNAPSHOT.entries[0], conversation=Conversation("c1", "c", "r", (bad,)))
+    backstage.answer = replace(SNAPSHOT, entries=(shown,), skipped=0, incomplete=False)
+    out = run("list", *BOX)[1]
+    assert out == "c  Eve [bold]x  decide  2h  one two [red]three\n"
+
+
+@real
+@pytest.mark.parametrize("command", [("triage",), ("ask", "x"), ("draft", "a"), ("eval",)])
+@pytest.mark.parametrize("configured", [True, False])
+def test_recordings_never_land_in_a_mailbox(
+    box: Path,
+    run: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    configured: bool,
+) -> None:
+    seen = []
+
+    class Recording:
+        def __init__(self, inner: Any, path: Path, mailbox: Path | None = None) -> None:
+            seen.append(mailbox)
+            raise ValueError("stopped here")
+
+    if not configured:
+        monkeypatch.delenv("INBOXVIEW_MAILBOX")
+    monkeypatch.setattr(cli, "RecordingBackend", Recording)
+    options = ["--backend", "claude", "--recordings", str(box.parent / "r.jsonl")]
+    if not configured:
+        options += ["--mailbox", str(box)]
+    assert run(*command, *options) == (1, "", "inboxview: stopped here\n")
+    assert seen == [box]
+
+
+@real
+def test_an_eval_recording_is_refused_in_the_mailbox_given(box: Path, run: Run) -> None:
+    before = (box / "1.eml").read_bytes()
+    options = ("--backend", "claude", "--recordings", str(box / "1.eml"), "--mailbox", str(box))
+    code, out, err = run("eval", *options)
+    assert (code, out) == (1, "") and "inside the mailbox" in err
+    assert (box / "1.eml").read_bytes() == before
 
 
 @real

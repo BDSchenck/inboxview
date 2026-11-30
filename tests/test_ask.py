@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 
 from inboxview import cli
-from inboxview.ask import ASK_SCHEMA, ASK_SYSTEM, REFUSAL, TOP, answer, retrieve
-from inboxview.claude import ModelBackend, UsageLimit
+from inboxview.ask import ASK_SCHEMA, ASK_SYSTEM, REFUSAL, TOP, UNKNOWN, answer, retrieve
+from inboxview.claude import MAX_MESSAGES, MAX_WROTE, ModelBackend, UsageLimit
 from inboxview.model import BackendError, Conversation, Message, Span
 
 PRICE = "The new price for kraft paper is 42 euros a roll."
@@ -216,6 +216,45 @@ def test_retrieval_is_the_same_every_time() -> None:
     assert ids("varnish", *many) == [f"c{i}" for i in range(6)]
 
 
+# What a refusal may say
+
+
+def refusal(question: str, *conversations: Conversation, unread: tuple[str, ...] = ()) -> Any:
+    result = answer(question, conversations, Model(), unread=unread)
+    assert result.refused
+    return result.reason, result.unexamined
+
+
+def test_a_message_left_out_of_a_long_conversation_is_not_called_absent() -> None:
+    thread = [msg("po", "The purchase order is PO-77.")]
+    thread += [msg(f"n{i}", "Thanks.") for i in range(MAX_MESSAGES)]
+    assert refusal("purchase order", conv(*thread)) == (UNKNOWN, ("older messages in: a",))
+    assert refusal("purchase order", conv(*thread[:MAX_MESSAGES])) == (REFUSAL, ())
+
+
+def test_matching_conversations_past_the_limit_are_named() -> None:
+    letters = "abcdefgh"
+    many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in letters[: TOP + 2]]
+    assert refusal("varnish", *many) == (UNKNOWN, ("other matching conversations: g, h",))
+    assert refusal("varnish", *many[:TOP]) == (REFUSAL, ())
+
+
+def test_conversations_that_do_not_match_were_covered() -> None:
+    others = [conv(msg(f"c{i}", "garage van")) for i in range(TOP + 2)]
+    assert refusal("varnish", conv(msg("a", "varnish")), *others) == (REFUSAL, ())
+
+
+def test_a_message_too_long_to_show_whole_is_not_called_examined() -> None:
+    long = conv(msg("l", "varnish " * (MAX_WROTE // 8) + "costs 9."))
+    assert refusal("varnish", long) == (UNKNOWN, ("the end of long messages in: a",))
+
+
+@pytest.mark.parametrize("question", ["varnish", "zebras"])
+def test_mail_that_was_not_read_is_not_called_absent(question: str) -> None:
+    found = refusal(question, conv(msg("a", "varnish")), unread=("files: 1",))
+    assert found == (UNKNOWN, ("files: 1",))
+
+
 # The command line
 
 
@@ -233,9 +272,14 @@ class Fake(ModelBackend):
 
 
 @pytest.fixture
-def ask(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> Any:
-    box = tmp_path.resolve() / "box"
-    box.mkdir()
+def box(tmp_path: Path) -> Path:
+    folder = tmp_path.resolve() / "box"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def ask(box: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> Any:
     (box / "1.eml").write_bytes(
         (
             "From: Nadia Osei <n@reed.example>\r\nTo: sam@paper.example\r\nSubject: Prices\r\n"
@@ -265,6 +309,35 @@ def test_the_claim_is_printed_and_then_its_quote_with_who_and_when(ask: Any) -> 
 def test_a_refusal_is_printed_as_one(ask: Any) -> None:
     assert ask({"claims": [claim("invented")]})[:2] == (0, "not in this mailbox\n")
     assert ask({"claims": []}, "zebras")[:2] == (0, "not in this mailbox\n")
+
+
+HTML = b"From: a@b.example\nContent-Type: text/html\n\n<b>x</b>"
+LONG = b"From: a@b.example\n\n" + b"word\n" * 20_000
+
+
+@pytest.mark.parametrize(
+    ("raw", "says"),
+    [
+        (b"x" * (1024 * 1024 + 1), "files that could not be read: 1"),
+        (HTML, "messages without readable plain text: 1"),
+        (LONG, "long messages cut short: 1"),
+    ],
+)
+@pytest.mark.parametrize("question", [QUESTION, "zebras"])
+def test_the_mail_that_was_not_read_is_stated(
+    ask: Any, box: Path, raw: bytes, says: str, question: str
+) -> None:
+    (box / "2.eml").write_bytes(raw)
+    code, out, _ = ask({"claims": []}, question)
+    assert code == 0 and out == f"{UNKNOWN}\n  not examined: {says}\n"
+
+
+def test_a_mailbox_over_its_limits_was_not_all_examined(
+    ask: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("inboxview.mail.MAX_FILES", 0)
+    out = ask({"claims": []}, "zebras")[1]
+    assert out == f"{UNKNOWN}\n  not examined: part of this mailbox, which was not read\n"
 
 
 def test_a_failure_is_not_printed_as_a_refusal(ask: Any) -> None:

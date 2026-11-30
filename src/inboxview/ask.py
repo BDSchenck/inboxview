@@ -12,6 +12,7 @@ from typing import Any
 
 from inboxview.claude import (
     MAX_MESSAGES,
+    MAX_WROTE,
     STRING,
     UNTRUSTED,
     authored,
@@ -27,6 +28,7 @@ from inboxview.model import BackendError, Conversation, Message, normalize_text
 TOP = 6
 MAX_CLAIMS, MAX_CLAIM, MAX_QUESTION = 8, 400, 1_000
 REFUSAL = "not in this mailbox"
+UNKNOWN = "could not be established from the messages examined"
 
 AskModel = Callable[[str, str, str], dict[str, Any]]
 
@@ -55,6 +57,7 @@ class Answer:
     claims: tuple[Claim, ...]
     refused: bool
     reason: str
+    unexamined: tuple[str, ...] = ()  # where an answer could still be, if it was refused
 
 
 def _words(text: str) -> list[str]:
@@ -62,7 +65,12 @@ def _words(text: str) -> list[str]:
 
 
 def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
-    """The conversations that share the question's words, best first, by BM25."""
+    """The best few of the conversations that share the question's words."""
+    return _matching(question, conversations)[:TOP]
+
+
+def _matching(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
+    """Every conversation that shares the question's words, best first, by BM25."""
     docs = [
         Counter(w for m in c.messages for w in _words(f"{m.subject} {m.from_header} {authored(m)}"))
         for c in conversations
@@ -79,7 +87,7 @@ def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conve
             value += rarity * doc[word] * 2.2 / (doc[word] + length)
         if value > 0:
             ranked.append((-value, index))
-    return [conversations[index] for _, index in sorted(ranked)[:TOP]]
+    return [conversations[index] for _, index in sorted(ranked)]
 
 
 def answer(
@@ -88,10 +96,13 @@ def answer(
     ask_model: AskModel,
     *,
     own: frozenset[str] = frozenset(),
+    unread: Sequence[str] = (),
 ) -> Answer:
-    found = retrieve(question, conversations)
+    """Claims, or a refusal. ``unread`` says what of the mailbox is not in the conversations."""
+    matching = _matching(question, conversations)
+    found = matching[:TOP]
     if not found:
-        return Answer((), True, REFUSAL)
+        return _refusal(unread)
     ids: dict[str, Message] = {}
     described = []
     for conversation in found:
@@ -104,7 +115,31 @@ def answer(
         raise BackendError("claude gave no list of claims")
     checked = [_claim(item, ids) for item in given[:MAX_CLAIMS]]
     claims = tuple(claim for claim in checked if claim is not None)
-    return Answer(claims, not claims, "" if claims else REFUSAL)
+    if claims:
+        return Answer(claims, False, "")
+    return _refusal([*_left_out(matching, found), *unread])
+
+
+def _refusal(unexamined: Sequence[str]) -> Answer:
+    """A fact is called absent only when everything readable was searched."""
+    return Answer((), True, UNKNOWN if unexamined else REFUSAL, tuple(unexamined))
+
+
+def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[str]:
+    """What matched the question but was not shown to the model."""
+    rest = [c.letter for c in matching[len(found) :]]
+    older = [c.letter for c in found if len(c.messages) > MAX_MESSAGES]
+    long = [
+        c.letter
+        for c in found
+        if any(len(authored(m)) > MAX_WROTE for m in c.messages[-MAX_MESSAGES:])
+    ]
+    named = (
+        ("other matching conversations", rest),
+        ("older messages in", older),
+        ("the end of long messages in", long),
+    )
+    return [f"{what}: {', '.join(letters)}" for what, letters in named if letters]
 
 
 def _claim(item: Any, ids: dict[str, Message]) -> Claim | None:

@@ -86,18 +86,32 @@ def _message(entry: Entry, message_id: str) -> Message:
     return next(m for m in entry.conversation.messages if m.id == message_id)
 
 
-def _request(entry: Entry) -> Evidence | None:
-    """The words someone is waiting on: the first body quote of a waiting judgement."""
+def _winner(entry: Entry, decision: Decision) -> Message:
+    """The message a decision rests on: every judgement puts the evidence that won first."""
+    evidence = decision.evidence
+    return _message(entry, evidence[0].message_id) if evidence else _latest(entry)
+
+
+def _asking(entry: Entry) -> Message | None:
+    """The message someone is waiting on an answer to, if a judgement found one."""
     shown_by_user = entry.decision.actor == "user" and entry.baseline.kind not in WAITING
-    if entry.decision.kind not in WAITING or shown_by_user:
+    if entry.decision.kind not in WAITING or shown_by_user or not entry.decision.evidence:
         return None
-    return next((e for e in entry.decision.evidence if e.field == "body"), None)
+    return _winner(entry, entry.decision)
+
+
+def _request(entry: Entry) -> Evidence | None:
+    """The asking message's own words. An ask in the subject alone is already the row's title."""
+    asking = _asking(entry)
+    if asking is None:
+        return None
+    quotes = (e for e in entry.decision.evidence if e.message_id == asking.id)
+    return next((e for e in quotes if e.field == "body"), None)
 
 
 def _subject_of(entry: Entry) -> Message:
     """The message a row is about: the one that asks, otherwise the newest."""
-    request = _request(entry)
-    return _message(entry, request.message_id) if request else _latest(entry)
+    return _asking(entry) or _latest(entry)
 
 
 def _who(message: Message) -> str:
@@ -151,6 +165,17 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
+def notices(snapshot: Snapshot) -> list[str]:
+    """What was not read, and whatever else there is to say about the whole mailbox."""
+    lines = []
+    # The reader's own notice gives the count with the reasons.
+    if snapshot.skipped and not any(n.startswith("files skipped") for n in snapshot.notices):
+        lines.append(f"{_plural(snapshot.skipped, 'file')} skipped")
+    if snapshot.incomplete:
+        lines.append("incomplete: part of this mailbox was not read")
+    return lines + [safe(n) for n in snapshot.notices]
+
+
 # --------------------------------------------------------------------------- sections
 
 
@@ -184,10 +209,7 @@ class _Renderer:
         return _clip(left, self.width)
 
     def notices(self) -> list[Text]:
-        lines = [f"{_plural(self.snap.skipped, 'file')} skipped"] if self.snap.skipped else []
-        if self.snap.incomplete:
-            lines.append("incomplete: part of this mailbox was not read")
-        lines += [safe(n) for n in self.snap.notices]
+        lines = notices(self.snap)
         return [_clip(Text(f"! {line}", style=DIM), self.width) for line in lines]
 
     def needs_you(self) -> list[Text]:
@@ -434,13 +456,44 @@ class _Layout(_Renderer):
         return lines or [Text("nothing cleared", style=DIM)]
 
 
+# --------------------------------------------------------------------------- list
+
+
+def list_rows(snapshot: Snapshot) -> list[dict[str, str | bool]]:
+    """Every conversation by its headers: nothing of any body, and no quote."""
+    rows: list[dict[str, str | bool]] = []
+    for entry in snapshot.entries:
+        about = _subject_of(entry)
+        rows.append(
+            {
+                "letter": entry.conversation.letter,
+                # With the address, which tells two people of one name apart.
+                "who": safe(about.from_header) or "unknown sender",
+                "class": entry.decision.kind,
+                "age": format_age(about.sent_at, snapshot.generated_at),
+                "subject": _title(entry),
+                "suspicious": entry.decision.suspicious,
+            }
+        )
+    return rows
+
+
+def list_lines(snapshot: Snapshot) -> list[str]:
+    """One line for each conversation, after what the reader has to say about the mailbox."""
+    lines = [f"! {notice}" for notice in notices(snapshot)]
+    for row in list_rows(snapshot):
+        flag = "suspicious · " if row["suspicious"] else ""
+        cells = (row["letter"], row["who"], row["class"], row["age"], f"{flag}{row['subject']}")
+        lines.append("  ".join(str(cell) for cell in cells))
+    return lines if snapshot.entries else [*lines, "no conversations"]
+
+
 # --------------------------------------------------------------------------- explain
 
 
 def _because(entry: Entry, decision: Decision) -> str:
     known = _BECAUSE.get(decision.reason)
-    quoted = next((e for e in decision.evidence if e.field == "body"), None)
-    who = _who(_message(entry, quoted.message_id) if quoted else _latest(entry))
+    who = _who(_winner(entry, decision))
     if known:
         return known.format(who=who)
     if decision.kind not in WAITING:
@@ -456,9 +509,12 @@ def _because(entry: Entry, decision: Decision) -> str:
 def render_explanation(entry: Entry, *, width: int) -> RenderableType:
     """Why one conversation is where it is: prose first, then every quote in full."""
     decision, baseline = entry.decision, entry.baseline
+    about = _winner(entry, decision)
     lines = [
-        Text.assemble((entry.conversation.letter, "bold"), "  ", _title(entry)),
-        Text(f"from {safe(_subject_of(entry).from_header) or 'unknown sender'}", style=DIM),
+        Text.assemble(
+            (entry.conversation.letter, "bold"), "  ", safe(about.subject) or "(no subject)"
+        ),
+        Text(f"from {safe(about.from_header) or 'unknown sender'}", style=DIM),
         Text(""),
         Text.assemble((decision.kind, "bold"), f", because {_because(entry, decision)}."),
     ]

@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple, TextIO
 
 from rich.console import Console
+from rich.text import Text
 
 from inboxview import __version__
 from inboxview.app import build_snapshot, triage
@@ -26,13 +27,22 @@ from inboxview.evaluate import evaluate_dev, load_cases, report
 from inboxview.mail import normalize_address
 from inboxview.manager import launch
 from inboxview.model import Action, Entry, Snapshot, snapshot_to_dict
-from inboxview.render import render_explanation, render_snapshot, safe
+from inboxview.render import (
+    list_lines,
+    list_rows,
+    notices,
+    render_explanation,
+    render_snapshot,
+    safe,
+)
 from inboxview.replay import RecordingBackend, ReplayBackend
 from inboxview.rules import RulesBackend
+from inboxview.state import UnknownLetterError, _decode, _lock, _read, _state_path
 from inboxview.watch import Shown, run_watch, signature
 
 COMMANDS = {
     "triage": 0,
+    "list": 0,
     "explain": 1,
     "done": 1,
     "show": 1,
@@ -45,6 +55,7 @@ COMMANDS = {
 USAGE = """\
 inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json | --watch]
        inboxview triage [--backend rules|claude|replay] [--limit N] [--json]
+       inboxview list [--json]
        inboxview explain LETTER
        inboxview done LETTER
        inboxview show LETTER
@@ -76,7 +87,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="print the whole snapshot, including addresses and message text",
+        help="print the whole snapshot, including addresses and message text; list has no text",
     )
     parser.add_argument(
         "--watch", action="store_true", help="full screen: arrows select, Enter explains, q quits"
@@ -122,8 +133,48 @@ def _error(message: str, code: int) -> int:
     return code
 
 
-def _find(snapshot: Snapshot, letter: str) -> Entry | None:
-    return next((e for e in snapshot.entries if e.conversation.letter == letter), None)
+def _same_path(given: str, fixed: str) -> bool:
+    return Path(given).expanduser().resolve() == Path(fixed).expanduser().resolve()
+
+
+def _same_addresses(given: list[str], fixed: str) -> bool:
+    try:
+        wanted = {normalize_address(a) for a in given}
+        return wanted == {normalize_address(a) for a in fixed.split(",") if a.strip()}
+    except ValueError:
+        return False
+
+
+def _check_locked(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """In a locked session the environment says which mailbox this is, and no option may differ."""
+    for option, variable, same in (
+        ("mailbox", "INBOXVIEW_MAILBOX", _same_path),
+        ("me", "INBOXVIEW_ME", _same_addresses),
+        ("state_dir", "INBOXVIEW_STATE_DIR", _same_path),
+    ):
+        given, fixed = getattr(args, option), os.environ.get(variable, "").strip()
+        if given is None:
+            continue
+        if not fixed or not same(given, fixed):
+            flag = "--" + option.replace("_", "-")
+            parser.error(f"INBOXVIEW_LOCKED is set, so {flag} must be what {variable} says")
+        setattr(args, option, None)  # what was checked is what is used
+
+
+def _find(snapshot: Snapshot, letter: str, root: Path, home: Path) -> Entry:
+    """The conversation with this letter, or that the one with this letter has joined."""
+    entries = {e.conversation.letter: e for e in snapshot.entries}
+    if letter not in entries:
+        path = _state_path(root, home)
+        with _lock(path.with_suffix(".lock")):
+            data = _read(path)
+        threads = _decode(path, data).threads.values() if data is not None else ()
+        letter = next((t.letter for t in threads if letter in t.aliases), letter)
+    if letter in entries:
+        return entries[letter]
+    partly = snapshot.incomplete or snapshot.skipped
+    hint = "; the mailbox could not be read completely" if partly else ""
+    raise UnknownLetterError(f"no conversation {letter!r}{hint}")
 
 
 def _check_options(args: argparse.Namespace, command: str, parser: argparse.ArgumentParser) -> None:
@@ -154,7 +205,7 @@ def _model_backend(args: argparse.Namespace, mailbox: Path | None) -> ModelBacke
         outside(path, mailbox)
     if args.backend == "replay":
         return ReplayBackend(path, backend.model)
-    return RecordingBackend(backend, path)
+    return RecordingBackend(backend, path, mailbox)
 
 
 def _evaluate(backend: ModelBackend) -> str:
@@ -192,10 +243,21 @@ def _evaluate(backend: ModelBackend) -> str:
     return "\n".join([*top, report(cases, scored, version, missed), "", *lines])
 
 
+def _unread(shown: Snapshot) -> list[str]:
+    """What the mailbox holds that is in no conversation, or not in full."""
+    unread = [f"files that could not be read: {shown.skipped}"] if shown.skipped else []
+    if shown.incomplete:
+        unread.append("part of this mailbox, which was not read")
+    partial = ("messages without readable plain text", "long messages cut short")
+    return unread + [notice for notice in shown.notices if notice.startswith(partial)]
+
+
 def _ask(question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]) -> str:
-    found = answer(question, [e.conversation for e in shown.entries], backend.raw, own=own)
+    conversations = [e.conversation for e in shown.entries]
+    found = answer(question, conversations, backend.raw, own=own, unread=_unread(shown))
     if found.refused:
-        return found.reason
+        missing = [f"  not examined: {safe(each)}" for each in found.unexamined]
+        return "\n".join([found.reason, *missing])
     lines = []
     for claim in found.claims:
         sent = claim.message.sent_at
@@ -220,8 +282,8 @@ def _run(
         parser.error(f"{command} needs a {'question' if command == 'ask' else 'letter'}")
     if args.demo and (words or args.mailbox or args.me):
         parser.error("--demo takes no command, mailbox or address")
-    if args.json and command != "triage":
-        parser.error("--json goes with the readout, triage and --demo")
+    if args.json and command not in ("triage", "list"):
+        parser.error("--json goes with the readout, triage, list and --demo")
     if args.watch and (words or args.demo or args.json):
         parser.error("--watch goes with the readout alone")
     if args.with_manager and (not args.demo or args.json):
@@ -231,13 +293,18 @@ def _run(
     if args.state_dir and (args.demo or command == "eval"):
         parser.error("--state-dir goes with a mailbox")
     _check_options(args, words[0] if words else "", parser)
+    # The demo gives its own state, and then the options are its own too.
+    if os.environ.get("INBOXVIEW_LOCKED", "").strip() == "1" and given.state_home is None:
+        _check_locked(args, parser)
 
     if command == "eval":
-        judge = _model_backend(args, None)
+        # Its mail is synthetic, but the recordings must not land in a mailbox that is the user's.
+        real = args.mailbox or os.environ.get("INBOXVIEW_MAILBOX", "").strip()
+        judge = _model_backend(args, Path(real).expanduser().absolute() if real else None)
         print(_evaluate(judge) if judge else evaluate_dev())
         return 0
 
-    letter = words[1].lower() if len(words) > 1 else ""
+    letter = words[1].lower() if len(words) > 1 and command != "ask" else ""
     action: tuple[Action, str] | None = None
     if command == "done":
         action = ("done", letter)
@@ -246,6 +313,8 @@ def _run(
 
     if args.with_manager:
         return play(Console(file=given.out, width=given.width, markup=False, highlight=False))
+    entry: Entry | None = None
+    joined = ""  # which conversation the one asked for is part of now
     if args.demo:
         snapshot = demo_snapshot()
     else:
@@ -290,19 +359,20 @@ def _run(
                 ).snapshot
             else:
                 snapshot = look(action=action)
-        except LookupError:
-            if action is None:
-                raise
-            return _error(f"no conversation {letter}", 2)
+            entry = _find(snapshot, letter, root, home) if letter else None
+        except UnknownLetterError as error:
+            return _error(str(error), 2)
+        if entry is not None and entry.conversation.letter != letter:
+            joined = f"{letter} joined {entry.conversation.letter}"
+            letter = entry.conversation.letter
         if command == "ask":
             assert judge is not None
             print(_ask(words[1], snapshot, judge, own), file=given.out)
             return 0
         if command == "draft":
-            assert judge is not None
-            entry = _find(snapshot, letter)
-            if entry is None:
-                return _error(f"no conversation {letter}", 2)
+            assert judge is not None and entry is not None
+            if joined:  # stdout is the draft and nothing else
+                print(f"inboxview: {joined}", file=sys.stderr)
             out = Path(args.out) if args.out else None
             if out is not None and os.path.lexists(outside(out, root)):
                 return _error("that file already exists", 1)
@@ -315,16 +385,23 @@ def _run(
             return 0
 
     console = Console(file=given.out, width=given.width, markup=False, highlight=False, emoji=False)
-    if args.json:
+    if command == "list":
+        if args.json:
+            listed = {"conversations": list_rows(snapshot), "notices": notices(snapshot)}
+            print(json.dumps(listed), file=given.out)
+        else:  # one line each, however long
+            console.print(Text("\n".join(list_lines(snapshot))), soft_wrap=True)
+    elif args.json:
         print(json.dumps(snapshot_to_dict(snapshot)), file=given.out)
     elif command == "explain":
-        entry = _find(snapshot, letter)
-        if entry is None:
-            return _error(f"no conversation {letter}", 2)
+        assert entry is not None
+        if joined:
+            console.print(joined)
         console.print(render_explanation(entry, width=console.width))
     elif action:
         section = "NEEDS YOU" if command == "show" else "CLEARED"
-        console.print(f"{letter} is in {section}. See why: inboxview explain {letter}")
+        prefix = f"{joined}. " if joined else ""
+        console.print(f"{prefix}{letter} is in {section}. See why: inboxview explain {letter}")
     else:
         console.print(render_snapshot(snapshot, width=console.width))
     return 0

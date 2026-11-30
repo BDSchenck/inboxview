@@ -22,18 +22,26 @@ command needs Claude or a mailbox of yours.
 ```
 inboxview --mailbox PATH --me you@example.org     the readout, by the rules
 inboxview triage [--backend rules|claude|replay]  the same, judging what is new
+inboxview list [--json]                           letter, who, class, age and subject of each
 inboxview explain c                               why conversation c is where it is
 inboxview done c                                  put c in CLEARED
 inboxview show c                                  put c in NEEDS YOU
 inboxview ask "QUESTION"                          an answer in quoted claims, or a refusal
 inboxview draft c [--body TEXT] [--out PATH]      a reply as text, or in a new file
+inboxview manager                                 a Claude Code session beside the readout
 inboxview eval [--backend rules|claude|replay]    results on the synthetic mailbox
 inboxview --json                                  the whole snapshot
 ```
 
 Every command except `--demo` and `eval` takes `--mailbox` and one or more `--me`. To leave them
 out, set `INBOXVIEW_MAILBOX` and `INBOXVIEW_ME` (comma-separated). `--json` prints addresses and
-message text: take care where you send it.
+message text: take care where you send it. `list` prints no message text and no quotes, but it does
+print names, addresses and subjects. When one conversation joins another, its old letter still works
+and the command says which letter it is now.
+
+With `INBOXVIEW_LOCKED=1` in the environment, `--mailbox`, `--me` and `--state-dir` are refused
+unless they say the same as `INBOXVIEW_MAILBOX`, `INBOXVIEW_ME` and `INBOXVIEW_STATE_DIR`. `manager`
+sets it for its session, so that the session keeps to one mailbox.
 
 ## What leaves your machine
 
@@ -44,6 +52,26 @@ message text: take care where you send it.
   uses only the synthetic mailbox.
 - `triage` uses the conversations that only the rules have judged, `draft` the one you name, and
   `ask` the six that best match your words, or none if no word matches.
+- `manager` opens Claude Code in this terminal, under your own account. Whatever a command prints in
+  that session goes to Anthropic, and so does what you type there. Two commands are allowed in
+  advance: `inboxview list`, the names, addresses and subjects of every conversation, and
+  `inboxview explain LETTER`, the sender, subject and quoted evidence of one. Claude Code asks you
+  before the others, except some read-only shell commands that it runs without asking. `ask` there
+  sends mail a second time, to the Claude that answers it.
+- Those calls and that session get none of the API keys, other providers, gateways or telemetry
+  settings in your environment. Settings managed by an organisation still apply.
+
+## What Claude Code keeps
+
+One-shot calls (`triage`, `ask`, `draft` and `eval`) ask Claude Code not to save the session, so it
+should keep no transcript of them. `inboxview manager` is an ordinary Claude Code session: Claude
+Code keeps its own transcript of it, with any mail read there, until its own cleanup removes it.
+inboxview does not delete that transcript. What Anthropic keeps is between you and Anthropic.
+
+## What inboxview keeps
+
+Letters, your own calls and short quotes from your mail, in your user state directory or in
+`INBOXVIEW_STATE_DIR`. `--recordings` and `draft --out` write only the file you name.
 
 inboxview opens no connection of its own. It needs no API key and keeps any you have set from that
 command, which it finds on `PATH` but never in the current directory.
@@ -54,7 +82,10 @@ command, which it finds on `PATH` but never in the current directory.
   first; `--limit N` asks about at most N. Claude may move a conversation, but may not clear a
   direct, unanswered question or lift a `suspicious` mark. If Claude is missing, slow, over its
   limit or quotes words that are not there, the rules' answer stands and the screen says so.
-- `ask` prints only claims whose quote is verbatim in a message, or `not in this mailbox`.
+- `ask` prints only claims whose quote is verbatim in a message, or one of
+  two refusals. `not in this mailbox` means everything readable was searched. `could not be
+  established from the messages examined` means something was left out or unread, and lists it.
+  Both are about words: mail that shares none with the question is not shown to Claude.
 - `draft` takes its recipients from the message headers, refuses a `suspicious` conversation and
   only ever writes text. `--body` uses your own words, and `--out` never replaces a file.
 - `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail
