@@ -51,18 +51,11 @@ SECRETS = {
 KEPT = {"CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CONFIG_DIR": "c"}
 
 
-def stand_in(base: dict[str, str]) -> dict[str, str]:
-    """claude.child_env as it is described, until there is one."""
-    return {k: v for k, v in base.items() if k not in SECRETS}
-
-
 Run = Callable[..., "tuple[int, dict[str, Any] | None]"]
 
 
 @pytest.fixture
 def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Run:
-    if not hasattr(claude, "child_env"):
-        monkeypatch.setattr(claude, "child_env", stand_in, raising=False)
     home = tmp_path.resolve()
     (home / "bin").mkdir()
     (home / "fake.py").write_text(FAKE)
@@ -127,8 +120,15 @@ def test_the_session_has_the_sign_in_and_no_other_destination(
 def test_nothing_starts_if_the_environment_cannot_be_stripped(
     run: Run, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    monkeypatch.delattr(claude, "child_env")
+    def broken(base: object) -> dict[str, str]:
+        raise OSError("no")
+
+    monkeypatch.setattr(manager, "child_env", broken)
     assert run() == (1, None) and "readout" not in capsys.readouterr().out
+
+
+def test_the_environment_is_stripped_by_the_one_rule_there_is() -> None:
+    assert vars(manager)["child_env"] is claude.child_env
 
 
 def test_only_list_and_a_bare_explain_are_allowed_in_advance(run: Run) -> None:
@@ -145,6 +145,14 @@ def test_only_list_and_a_bare_explain_are_allowed_in_advance(run: Run) -> None:
     # A wildcard, in either spelling, would admit options after the letter.
     exact = re.compile(r"Bash\(inboxview (list|explain [a-z]{1,2})\)")
     assert all(exact.fullmatch(rule) for rule in rules)
+
+
+def test_list_is_described_as_what_it_prints() -> None:
+    printed = "`inboxview list` the letter, sender and address, class, age and subject of all"
+    assert printed in manager.NOTICE
+    brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
+    assert "inboxview list every conversation, from its headers; no message text" in brief
+    assert "the one `list` has for that person" in brief  # so it prints the address
 
 
 def test_what_claude_sees_is_said_before_the_session_opens(

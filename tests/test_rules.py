@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
+from inboxview import cli, state
+from inboxview.mail import read_mailbox
 from inboxview.model import Conversation, Decision, Message, Span, validate_evidence
 from inboxview.rules import RulesBackend
 
@@ -355,3 +358,95 @@ def test_suspicion_stays_beside_a_protected_question() -> None:
     decision = judge(msg("m1", "Can you approve this payment?", "omar@paperwoks.example"))
     assert (decision.kind, decision.suspicious, decision.protected) == ("decide", True, True)
     assert list(cited(decision)) == ["approval", "direct_to", "lookalike_domain"]
+
+
+# Addresses that were refused. A sharp s is not ss, so fa\u00df.example is not fass.example.
+
+SHARP = "fa\u00df.example"
+OWN_SHARP = "sam@xn--fa-hia.example"  # the owner of fa\u00df.example
+UNSAFE = "address_cannot_be_used_safely"
+
+
+def eml(folder: Path, to: str, sender: str, body: str) -> Path:
+    folder.mkdir()
+    head = f"From: {sender}\nTo: {to}\nMessage-ID: <1@x.example>\nSubject: Proof\n"
+    (folder / "1.eml").write_bytes(f"{head}\n{body}\n".encode())
+    return folder
+
+
+def read(folder: Path, *own: str) -> Decision:
+    return judge(*read_mailbox(folder).messages, own=frozenset(own))
+
+
+def test_a_question_from_a_refused_address_is_in_needs_you_and_suspicious(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    box = eml(tmp_path / "mail", ME, f"Anna <anna@{SHARP}>", "Can you approve the proof?")
+    common = ["--mailbox", str(box), "--me", ME, "--state-dir", str(tmp_path / "state")]
+    assert cli.main(common) == 0
+    out = capsys.readouterr().out
+    needs_you = out.partition("NEEDS YOU")[2].partition("CLEARED")[0]
+    for part in ("Anna", "decide", "suspicious", "Can you approve the proof?"):
+        assert part in needs_you, part
+    assert cli.main(["explain", "a", *common]) == 0
+    out = capsys.readouterr().out
+    assert "decide, because Anna asks for a decision" in out and "Suspicious" in out
+    assert "address cannot be used safely  ·  from" in out and f"anna@{SHARP}" in out
+
+
+def test_a_refused_sender_is_cited_by_the_from_header(tmp_path: Path) -> None:
+    box = eml(tmp_path / "mail", ME, f"Anna <anna@{SHARP}>", "When is it due?")
+    decision = read(box, ME)
+    assert (decision.kind, decision.suspicious, decision.protected) == ("reply", True, True)
+    assert cited(decision)[UNSAFE] == f"Anna <anna@{SHARP}>"
+    assert [e.field for e in decision.evidence] == ["body", "to_header", "from_header"]
+
+
+def test_an_unusable_sender_alone_is_neither_an_ask_nor_suspicious() -> None:
+    nobody = replace(msg("m1", "When is it due?"), sender=None)
+    assert judge(replace(nobody, from_header="")).kind == "fyi"
+    for message in (msg("m1", "Boxes arrived."), msg("m1", "Is it due?", to="omar@x.example")):
+        decision = judge(replace(message, sender=None))
+        assert (decision.kind, decision.suspicious) == ("fyi", False)
+
+
+@pytest.mark.parametrize(
+    ("to", "own", "asks"),
+    [
+        (f"Sam <sam@{SHARP}>", OWN_SHARP, True),
+        ("Sam <SAM@fa\u00df.EXAMPLE>", OWN_SHARP, True),
+        (f"Omar <omar@x.example>, sam@{SHARP}", OWN_SHARP, True),
+        (f"Sam <sam@{SHARP}>", "sam@fass.example", False),  # what conversion would make of it
+        (f"Sam <omar@{SHARP}>", OWN_SHARP, False),  # a colleague
+        ("Sam <sam@fass.example>", OWN_SHARP, False),
+        ("Sam <sam@FA\u1e9e.example>", OWN_SHARP, False),
+        ("Sam <sam@paperwor\u212as.example>", ME, False),  # a Kelvin sign
+        (f'"sam@{SHARP}, Ltd" <omar@x.example>', OWN_SHARP, False),  # only a display name
+        (f"sam@{SHARP} <omar@x.example>", OWN_SHARP, False),
+    ],
+)
+def test_a_refused_spelling_of_an_own_address_in_to(
+    tmp_path: Path, to: str, own: str, asks: bool
+) -> None:
+    decision = read(eml(tmp_path / "mail", to, NADIA, "When is it due?"), own)
+    assert (decision.kind == "reply", decision.suspicious) == (asks, asks)
+    if asks:
+        assert cited(decision)["direct_to"] == cited(decision)[UNSAFE]
+        assert cited(decision)[UNSAFE].lower() == f"sam@{SHARP}"
+        assert {e.field for e in decision.evidence if e.rule == UNSAFE} == {"to_header"}
+
+
+def test_a_usable_own_address_in_to_is_the_one_that_counts(tmp_path: Path) -> None:
+    to = f"sam@{SHARP}, {OWN_SHARP}"
+    decision = read(eml(tmp_path / "mail", to, NADIA, "When is it due?"), OWN_SHARP)
+    assert (decision.kind, decision.suspicious) == ("reply", False)
+    assert cited(decision)["direct_to"] == OWN_SHARP
+
+
+def test_the_unsafe_address_is_kept_when_claude_decides(tmp_path: Path) -> None:
+    box = eml(tmp_path / "mail", ME, f"Anna <anna@{SHARP}>", "When is it due?")
+    conversation = Conversation("c1", "a", "r", read_mailbox(box).messages)
+    baseline = RulesBackend().judge(conversation, own=frozenset({ME}))
+    proposal = replace(baseline, actor="claude", evidence=baseline.evidence[:1], suspicious=False)
+    decision = state._accept(conversation, baseline, proposal)
+    assert decision.suspicious and UNSAFE in cited(decision)

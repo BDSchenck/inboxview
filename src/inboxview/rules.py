@@ -20,7 +20,7 @@ from inboxview.model import (
 )
 
 # Changing any rule or phrase must change this, so that cached judgements are redone.
-RULES_VERSION = "1"
+RULES_VERSION = "2"
 
 # ---------------------------------------------------------------------------------------------------
 # Every phrase the rules know. All are matched case-insensitively within one sentence of one authored
@@ -129,7 +129,10 @@ BULK_PRECEDENCE = frozenset({"bulk", "junk", "list"})
 
 # Rules whose evidence is an ask that is still open.
 ASK_RULES = frozenset({"approval", "choice", "question", "request"})
-SUSPICION_RULES = frozenset({"lookalike_domain", "suspect_from", "suspect_reply_to"})
+UNSAFE_ADDRESS = "address_cannot_be_used_safely"
+SUSPICION_RULES = frozenset(
+    {"lookalike_domain", "suspect_from", "suspect_reply_to", UNSAFE_ADDRESS}
+)
 
 _MAX_QUOTE = 200
 _UNKNOWN_DATE = datetime.max.replace(tzinfo=timezone.utc)
@@ -150,6 +153,8 @@ _RECEIPT = _compile(RECEIPT_SUBJECTS)
 _AUTOMATED = _compile(AUTOMATED_SENDERS)
 _REPLY_PREFIX = _compile((REPLY_PREFIX,))
 _SENTENCE = re.compile(r"""[^\s].*?(?:[.?!]+["')\]”’]*(?=\s|$)|$)""", re.DOTALL)
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+_SPELLED = re.compile(r"""(?P<local>[^\s<>@,;:"]+)@(?P<domain>[^\s<>@,;:"]+)""")
 _ENDS_AS_QUESTION = re.compile(r"""\?[?!]*["')\]”’]*$""")
 
 
@@ -260,8 +265,9 @@ def _insufficient(message: Message) -> Decision:
 
 
 def _ask(message: Message, own: frozenset[str]) -> _Ask | None:
-    addressee = next((a for a in message.to if a.casefold() in own), None)
-    if addressee is None or message.sender is None or _is_own(message, own):
+    addressee = _own_in_to(message, own) or _refused_own_in_to(message, own)
+    # A sender whose address was refused still asks; only a message from nobody at all does not.
+    if addressee is None or not (message.sender or message.from_header) or _is_own(message, own):
         return None
     if _is_program(message):
         return None
@@ -354,7 +360,41 @@ def _answer(
     return None
 
 
-# Who sent it
+# Who it is to, and who sent it
+
+
+def _own_in_to(message: Message, own: frozenset[str]) -> str | None:
+    return next((a for a in message.to if a.casefold() in own), None)
+
+
+def _refused_own_in_to(message: Message, own: frozenset[str]) -> str | None:
+    """An own address in To as the header spells it, where the reader would not convert it.
+
+    The domains are compared unconverted: an own xn-- name as the letters it stands for, and only
+    ASCII letters in lower case, so a sharp s is neither ss nor a capital sharp s.
+    """
+    mine = {
+        (local, ".".join(map(_letters, domain.split("."))))
+        for local, _, domain in (a.rpartition("@") for a in own)
+    }
+    for item in _QUOTED.sub("", message.to_header).split(","):
+        # As in the reader: what is in the brackets counts, and a name before them does not.
+        found = _SPELLED.search(item.rpartition("<")[2])
+        if found is not None:
+            domain = "".join(c.lower() if c.isascii() else c for c in found["domain"])
+            if not domain.isascii() and (found["local"].casefold(), domain) in mine:
+                return found.group()
+    return None
+
+
+def _letters(label: str) -> str:
+    """The letters an xn-- label stands for. Nothing is folded, unlike in the idna codec."""
+    if not label.startswith("xn--"):
+        return label
+    try:
+        return label[4:].encode("ascii").decode("punycode")
+    except UnicodeError:
+        return label
 
 
 def _is_own(message: Message, own: frozenset[str]) -> bool:
@@ -387,6 +427,23 @@ def _is_program(message: Message) -> bool:
 
 
 def _suspicion(message: Message, own: frozenset[str]) -> list[Evidence]:
+    return _unsafe_address(message, own) + _impersonation(message, own)
+
+
+def _unsafe_address(message: Message, own: frozenset[str]) -> list[Evidence]:
+    """An ask from or to an address the reader refused, because it could be somebody else's."""
+    ask = _ask(message, own)
+    if ask is None:
+        return []
+    cited = []
+    if message.sender is None:
+        cited.append(_whole(message, "from_header", UNSAFE_ADDRESS))
+    if _own_in_to(message, own) is None:
+        cited.append(replace(ask.addressee, rule=UNSAFE_ADDRESS))
+    return cited
+
+
+def _impersonation(message: Message, own: frozenset[str]) -> list[Evidence]:
     domains = {a.rpartition("@")[2].casefold() for a in own} - PUBLIC_MAIL_DOMAINS
     if message.sender is None:
         return []

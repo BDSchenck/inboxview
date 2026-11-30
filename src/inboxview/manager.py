@@ -4,13 +4,13 @@ Adapted and simplified from agentview's manager.py (MIT, Copyright (c) 2026 Brys
 
 The session gets an empty folder of its own, no settings, hooks, MCP servers or memory of the owner's
 or of any project, and a mailbox that INBOXVIEW_LOCKED keeps its commands from exchanging for
-another. It reads mail that other people wrote, so only ``inboxview list`` and ``inboxview explain
-LETTER`` are allowed in advance. Those are exact commands: a rule ending in a wildcard would also
-admit any option added after it. Claude Code decides the rest. It runs a few read-only shell commands
-without asking whatever is set here, and settings managed by an organisation still apply. Every
-process starts from an argument list. Windows runs a ``.cmd`` wrapper through cmd.exe even so, so a
-command with anything in it that cmd.exe would interpret is refused. The tmux branch has not been
-run.
+another: with it set, cli.py is to refuse every option that would change the mailbox. It reads mail
+that other people wrote, so only ``inboxview list`` and ``inboxview explain LETTER`` are allowed in
+advance. Those are exact commands: a rule ending in a wildcard would also admit any option added
+after it. Claude Code decides the rest. It runs a few read-only shell commands without asking
+whatever is set here, and settings managed by an organisation still apply. Every process starts
+from an argument list. Windows runs a ``.cmd`` wrapper through cmd.exe even so, so a command with
+anything in it that cmd.exe would interpret is refused. The tmux branch has not been run.
 """
 
 from __future__ import annotations
@@ -26,8 +26,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from inboxview import claude as claude_module
-from inboxview.claude import find_claude
+from inboxview.claude import child_env, find_claude
 from inboxview.render import safe
 
 UNAVAILABLE = 3
@@ -53,7 +52,8 @@ ISOLATED = {
 }
 NOTICE = (
     "Claude sees what this session reads: `inboxview explain` gives it the message bodies of one "
-    "conversation, and `inboxview list` the headers of all of them."
+    "conversation, and `inboxview list` the letter, sender and address, class, age and subject of "
+    "all of them."
 )
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')
@@ -78,12 +78,6 @@ def claude_command(claude: str, brief: Path, settings: Path) -> list[str]:
         *("--tools", "Bash"),
         *("--append-system-prompt-file", str(brief)),
     ]
-
-
-def child_env(base: Mapping[str, str]) -> dict[str, str]:
-    """``inboxview.claude.child_env``, looked up when used; without it nothing starts."""
-    stripped: dict[str, str] = vars(claude_module)["child_env"](dict(base))
-    return stripped
 
 
 def environment(
@@ -177,7 +171,8 @@ def launch(
         return _fail(
             "the inboxview command is not on PATH, where the session looks for it", UNAVAILABLE
         )
-    session = environment(env, mailbox, me, state)  # before anything is opened
+    # Before anything is opened: if the environment cannot be stripped, nothing starts.
+    session = environment(env, mailbox, me, state)
     with (
         as_file(files("inboxview") / "INBOXMANAGER.md") as brief,
         _folder("inboxmanager-") as empty,
