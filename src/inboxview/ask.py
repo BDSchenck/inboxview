@@ -10,7 +10,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from inboxview.claude import STRING, UNTRUSTED, authored, describe, find_quote, prompt_text, schema
+from inboxview.claude import (
+    MAX_MESSAGES,
+    STRING,
+    UNTRUSTED,
+    authored,
+    describe,
+    find_quote,
+    message_id,
+    prompt_text,
+    schema,
+)
 from inboxview.model import BackendError, Conversation, Message, normalize_text
 
 TOP = 6
@@ -27,7 +37,7 @@ ASK_SYSTEM = (
     "Leave out whatever no message states. If the email does not answer the question, return no "
     "claims."
 )  # fmt: skip
-_CLAIM = schema(text=STRING, message=STRING, quote=STRING)
+_CLAIM = schema(text=STRING, message=message_id(TOP * MAX_MESSAGES), quote=STRING)
 ASK_SCHEMA = json.dumps(schema(claims={"type": "array", "items": _CLAIM}))
 
 

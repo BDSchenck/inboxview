@@ -712,3 +712,9 @@ def test_a_plain_look_and_rules_triage_never_ask_claude(run: Any) -> None:
 def test_options_that_would_be_ignored_are_usage_errors(run: Any, argv: tuple[str, ...]) -> None:
     code, out, err = run(None, *argv)
     assert (code, out) == (2, "") and err
+
+
+def test_the_model_can_only_name_message_ids_the_prompt_can_hold() -> None:
+    for text, count in ((JUDGE_SCHEMA, 12), (ASK_SCHEMA, 72)):
+        found = json.dumps(json.loads(text))
+        assert f'"m{count}"' in found and f'"m{count + 1}"' not in found

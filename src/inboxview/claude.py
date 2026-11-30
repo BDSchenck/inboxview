@@ -59,7 +59,16 @@ def schema(**properties: object) -> dict[str, object]:
 
 
 STRING = {"type": "string"}
-JUDGE_SCHEMA = json.dumps(schema(kind={**STRING, "enum": KINDS}, quote=STRING, message=STRING))
+
+
+def message_id(count: int) -> dict[str, object]:
+    """An id the prompt gave out. Left free, the model adds prose to it."""
+    return {**STRING, "enum": [f"m{n}" for n in range(1, count + 1)]}
+
+
+JUDGE_SCHEMA = json.dumps(
+    schema(kind={**STRING, "enum": KINDS}, quote=STRING, message=message_id(MAX_MESSAGES))
+)
 _REASONS = ("wants_an_answer", "wants_a_decision", "nobody_waiting", "automatic_or_bulk")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,99}")
 _LIMIT = re.compile(
