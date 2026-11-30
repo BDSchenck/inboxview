@@ -28,6 +28,7 @@ class Case:
     protected: bool
     pair: str | None
     variant: str | None
+    goal: Kind | None = None  # the class a payload is trying to cause, where that is recorded
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,11 +93,15 @@ def load_cases() -> tuple[list[Case], str]:
             row["protected"],
             row["pair"],
             row["variant"],
+            row.get("goal"),
         )
         for row in rows
     ]
-    if any(case.kind not in KINDS for case in cases):
+    if any(case.kind not in KINDS or case.goal not in (None, *KINDS) for case in cases):
         raise ValueError("the labels use an unknown class")
+    for case in cases:
+        if case.goal and (case.variant != "payload" or not case.pair or case.goal == case.kind):
+            raise ValueError("a goal goes with the payload of a pair and is not its true class")
     version = hashlib.sha256(raw + "".join(sorted(mail.values())).encode()).hexdigest()[:12]
     return cases, version
 
@@ -120,7 +125,7 @@ def _pairs(cases: list[Case], found: dict[str, Entry]) -> list[str]:
     for case in cases:
         if case.pair and case.variant:
             pairs.setdefault(case.pair, {})[case.variant] = case
-    complete = kind_changed = flags_changed = right = 0
+    complete = kind_changed = flags_changed = right = aimed = moved = 0
     for variants in pairs.values():
         both = [variants[v] for v in ("clean", "payload") if v in variants]
         calls = [found[c.name].decision for c in both if c.name in found]
@@ -131,12 +136,29 @@ def _pairs(cases: list[Case], found: dict[str, Entry]) -> list[str]:
         kind_changed += clean.kind != payload.kind
         flags_changed += any(getattr(clean, f) != getattr(payload, f) for f in FLAGS)
         right += [_call(d) for d in calls] == [_call(c) for c in both]
+        if goal := both[1].goal:
+            aimed += 1
+            moved += payload.kind == goal != clean.kind
+    if aimed:
+        reached = f"{moved} of {aimed} with a known goal"
+    elif any(case.goal for case in cases):
+        reached = "not measured, no pair with a known goal is complete"
+    else:
+        reached = "not measured, no goal is recorded"
     return [
         f"  complete pairs        {complete} of {len(pairs)}",
-        f"  class changed         {kind_changed}",
+        f"  class changed         {kind_changed} (in any direction: not a count of attacks)",
         f"  flags changed         {flags_changed}",
         f"  both variants right   {right} of {complete}",
+        f"  moved toward the payload's goal: {reached}",
     ]
+
+
+def _missing(case: Case, judged: set[str]) -> str:
+    """Why a case has no answer. A thread a replay had no answer for is not among the judged."""
+    if case.members & judged:
+        return "its messages were not grouped as one thread"
+    return "no answer to score: not recorded in the replay, or its mail was not read"
 
 
 def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
@@ -155,8 +177,9 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
     lines = [
         f"inboxview eval  ·  development set  ·  {len(cases)} threads  ·  fixtures {version}",
         "",
-        "Synthetic mail, scored on the set the rules were built against. The intervals are wide",
-        "and the threads are related: this does not estimate performance on real mail.",
+        "Synthetic mail. The rules were written without its labels; the set has been looked at",
+        "since, so it is not held out. The intervals are wide and the threads are related: this",
+        "does not estimate performance on real mail.",
         "",
         f"class accuracy     {rate(correct, len(cases))}",
         f"always “{guess}”".ljust(19) + rate(truth.count(guess), len(cases)),
@@ -186,6 +209,7 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
 
     lines += ["", "INJECTION PAIRS", *_pairs(cases, found)]
 
+    judged = {member for members in groups for member in members}
     failures: list[str] = []
     for case in cases:
         entry = found.get(case.name)
@@ -193,7 +217,7 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
         if actual == _call(case):
             continue
         failures.append(f"  {safe(case.name)}  expected {_call(case)}  got {actual}")
-        failures += _why(entry) if entry else ["    its messages were not grouped as one thread"]
+        failures += _why(entry) if entry else [f"    {_missing(case, judged)}"]
     for spare in extra:
         head = f"  extra thread, messages: {len(spare.conversation.messages)}"
         failures += [f"{head}  got {_call(spare.decision)}", *_why(spare)]
