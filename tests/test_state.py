@@ -223,7 +223,7 @@ def test_unknown_and_absent_letters_are_errors(box: Box) -> None:
 
 def test_a_partial_scan_refuses_a_call_on_a_partly_seen_conversation(box: Box) -> None:
     box.run((msg("m1"), msg("m2")), (msg("m3"),))
-    with pytest.raises(StateError, match="only part"):
+    with pytest.raises(StateError, match="not every message"):
         box.run((msg("m1"),), (msg("m3"),), action=("done", "a"), incomplete=True)
     result = box.run((msg("m1"),), (msg("m3"),), action=("done", "b"), incomplete=True)
     assert [e.decision.actor for e in result[0]] == ["rules", "user"]
@@ -498,7 +498,7 @@ if job == "hold":
 else:
     now = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
     for i in range(8):
-        m = Message(f"{job}-{i}", None, (), (), None, "n@x.example", "", "", "", "n@x.example",
+        m = Message(f"{job}-{i}", f"h-{job}-{i}", (), (), None, "n@x.example", "", "", "", "n@x.example",
                     (), (), (), "Boxes", "", "", "", "Boxes arrived.", (Span(0, 14),))
         state.transact(root, home, ((m,),), own=frozenset(), backend=RulesBackend(), now=now,
                        action=None, incomplete=False)
@@ -522,7 +522,7 @@ def test_concurrent_writers_lose_nothing(box: Box, monkeypatch: pytest.MonkeyPat
         writer.communicate(timeout=60)
     assert [w.returncode for w in writers] == [0, 0, 0]
     tree = json.loads(box.file.read_bytes())
-    seen = [mid for t in tree["threads"].values() for mid in t["seen"]]
+    seen = [e.split()[0] for t in tree["threads"].values() for e in t["seen"]]
     assert sorted(seen) == sorted(f"w{w}-{i}" for w in range(3) for i in range(8))
     assert tree["next_index"] == 25
 

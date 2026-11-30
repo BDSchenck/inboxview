@@ -23,7 +23,7 @@ from inboxview.model import (
 )
 from inboxview.replay import ReplayMiss
 from inboxview.rules import ASK_RULES, RulesBackend
-from inboxview.state import NotAsked, transact
+from inboxview.state import NotAsked, fingerprint, transact
 from inboxview.threads import group_messages
 
 
@@ -38,6 +38,8 @@ def build_snapshot(
     action: tuple[Action, str] | None = None,
     drafted: int = 0,
 ) -> Snapshot:
+    # Taken before the mail is read: a call must not land on a state newer than what it rests on.
+    before = fingerprint(root, state_home) if action else None
     read = read_mailbox(root)
     entries, activity, today, notices = transact(
         root,
@@ -47,7 +49,9 @@ def build_snapshot(
         backend=backend,
         now=now,
         action=action,
-        incomplete=read.incomplete,
+        # A skipped file may be a message of any conversation, so for the state it is a gap too.
+        incomplete=read.incomplete or read.skipped > 0,
+        expected=before,
         drafted=drafted,
     )
     return Snapshot(

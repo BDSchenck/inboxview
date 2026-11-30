@@ -6,6 +6,8 @@ import hashlib
 import os
 import re
 import stat
+import stringprep
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from email import message_from_bytes
@@ -14,7 +16,7 @@ from email.message import Message as RawMessage
 from email.policy import EmailPolicy
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from inboxview.model import Message, ReadResult, Span, normalize_text
 
@@ -44,10 +46,26 @@ _SEPARATOR = re.compile(
 )
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*(?=\s)")
 _REGISTRY = HeaderRegistry()
+# Scripts whose letters can pass for one another's.
+_ALIKE = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
 
 
 class _Skip(Exception):
     """This file is not read; the argument is the reason to count it under."""
+
+
+class _DomainRefused(ValueError):
+    """The domain is not ASCII, and its ASCII form could be somebody else's."""
+
+
+class _Found(NamedTuple):
+    addresses: tuple[str, ...]
+    clean: bool  # the whole value was well formed
+    refused: str  # why an address in it is not used, if one is not
+
+    def all_or_none(self) -> tuple[str, ...]:
+        """For a header that says who to write to: part of it would be a choice they did not make."""
+        return () if self.refused else self.addresses
 
 
 class _Policy(EmailPolicy):
@@ -72,6 +90,7 @@ def read_mailbox(root: Path) -> ReadResult:
     messages: dict[str, Message] = {}
     skipped: Counter[str] = Counter()
     truncated: set[str] = set()
+    refused: set[str] = set()
     examined = 0
     remaining = MAX_TOTAL_BYTES
     for name in names[:MAX_FILES]:
@@ -83,7 +102,7 @@ def read_mailbox(root: Path) -> ReadResult:
             remaining -= min(len(raw), limit)
             if len(raw) > limit:
                 raise _Skip("too large")
-            message, cut = _parse(raw)
+            message, cut, unused = _parse(raw)
         except _Skip as skip:
             skipped[str(skip)] += 1
         except OSError:
@@ -94,6 +113,8 @@ def read_mailbox(root: Path) -> ReadResult:
             messages[message.id] = message
             if cut:
                 truncated.add(message.id)
+            if unused:
+                refused.add(message.id)
         examined += 1
 
     unexamined = len(names) - examined
@@ -107,6 +128,10 @@ def read_mailbox(root: Path) -> ReadResult:
     for text, count in (
         ("messages without readable plain text", sum(not m.body for m in messages.values())),
         ("long messages cut short", len(truncated)),
+        (
+            "messages with an address not used, its domain does not convert exactly",
+            len(refused),
+        ),
         ("Message-IDs used by different messages, not linked", sum(n > 1 for n in mids.values())),
     ):
         if count:
@@ -118,12 +143,14 @@ def read_mailbox(root: Path) -> ReadResult:
 def normalize_address(value: str) -> str:
     """The one address in value, with its domain in lower-case IDNA. ValueError otherwise."""
     try:
-        found, clean = _addresses(value)
+        found = _addresses(value)
     except Exception:  # As in read_mailbox.
-        clean = False
-    if not clean or not value.isprintable() or len(found) != 1:
+        found = _Found((), False, "")
+    if found.refused:
+        raise ValueError(found.refused)
+    if not found.clean or not value.isprintable() or len(found.addresses) != 1:
         raise ValueError("not a single email address")
-    return found[0]
+    return found.addresses[0]
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -134,7 +161,8 @@ def _is_link(info: os.stat_result) -> bool:
 def _candidates(root: Path) -> list[str] | None:
     """Sorted relative names, or None if there are too many entries to list."""
     maildir = (root / "cur").is_dir() and (root / "new").is_dir()
-    folders = ["cur/", "new/"] if maildir else [""]
+    # new first: a message a mail client moves between the two listings is then seen at least once.
+    folders = ["new/", "cur/"] if maildir else [""]
     if any(_is_link(os.lstat(root / folder)) for folder in ["", *folders]):
         raise OSError("the mailbox, or a folder in it, is a link")
     seen = 0
@@ -165,8 +193,8 @@ def _read_file(path: Path, limit: int) -> bytes:
         return file.read(limit + 1)
 
 
-def _parse(raw: bytes) -> tuple[Message, bool]:
-    """The message, and whether its body was cut."""
+def _parse(raw: bytes) -> tuple[Message, bool, bool]:
+    """The message, whether its body was cut, and whether an address in it was refused."""
     _precheck(raw)
     parsed = message_from_bytes(raw, policy=_POLICY)
     headers: dict[str, list[str]] = {}
@@ -185,34 +213,41 @@ def _parse(raw: bytes) -> tuple[Message, bool]:
 
     if not any(every(name) for name in ("from", "to", "cc", "subject")):
         raise _Skip("malformed")
-    senders, _ = _addresses(first("from"))
+    from_, reply_to = _addresses(first("from")), _addresses(first("reply-to"))
+    to, cc = _addresses(every("to")), _addresses(every("cc"))
+    senders = from_.all_or_none()
     mids = _LINK_TOKEN.findall(first("message-id"))
     in_reply_to = first("in-reply-to")
     if _LINK_TOKEN.sub("", in_reply_to).strip():
         # The old "message of Monday from <address>" form names a person, not a message.
         in_reply_to = ""
     body, authored, cut = _canonical_body(_plain_text(parsed))
-    return Message(
-        id="sha256:" + hashlib.sha256(raw).hexdigest(),
-        mid=_link(mids[0]) if len(mids) == 1 else None,
-        references=tuple(map(_link, _LINK_TOKEN.findall(first("references")))),
-        in_reply_to=tuple(map(_link, _LINK_TOKEN.findall(in_reply_to))),
-        sent_at=_date(first("date")),
-        from_header=_decode_header(first("from")),
-        to_header=_decode_header(every("to")),
-        cc_header=_decode_header(every("cc")),
-        reply_to_header=_decode_header(first("reply-to")),
-        sender=senders[0] if len(senders) == 1 else None,
-        to=_addresses(every("to"))[0],
-        cc=_addresses(every("cc"))[0],
-        reply_to=_addresses(first("reply-to"))[0],
-        subject=_decode_header(first("subject")),
-        auto_submitted=_decode_header(first("auto-submitted")),
-        list_id=_decode_header(first("list-id")),
-        precedence=_decode_header(first("precedence")),
-        body=body,
-        authored=authored,
-    ), cut
+    return (
+        Message(
+            id="sha256:" + hashlib.sha256(raw).hexdigest(),
+            mid=_link(mids[0]) if len(mids) == 1 else None,
+            references=tuple(map(_link, _LINK_TOKEN.findall(first("references")))),
+            in_reply_to=tuple(map(_link, _LINK_TOKEN.findall(in_reply_to))),
+            sent_at=_date(first("date")),
+            from_header=_decode_header(first("from")),
+            to_header=_decode_header(every("to")),
+            cc_header=_decode_header(every("cc")),
+            reply_to_header=_decode_header(first("reply-to")),
+            sender=senders[0] if len(senders) == 1 else None,
+            # The user may be one of several, and must not be lost with another's address.
+            to=to.addresses,
+            cc=cc.addresses,
+            reply_to=reply_to.all_or_none(),
+            subject=_decode_header(first("subject")),
+            auto_submitted=_decode_header(first("auto-submitted")),
+            list_id=_decode_header(first("list-id")),
+            precedence=_decode_header(first("precedence")),
+            body=body,
+            authored=authored,
+        ),
+        cut,
+        any(found.refused for found in (from_, reply_to, to, cc)),
+    )
 
 
 def _precheck(raw: bytes) -> None:
@@ -254,29 +289,70 @@ def _decode_header(value: str) -> str:
     return normalize_text(_scrub(str(_REGISTRY("subject", value))))
 
 
-def _addresses(value: str) -> tuple[tuple[str, ...], bool]:
-    """Addresses in header order, and whether the whole value was well formed."""
+def _addresses(value: str) -> _Found:
+    """Addresses in header order."""
     if len(value) > MAX_HEADER_VALUE:
         raise _Skip("over limits")
+    refused = ""
+
+    def usable(local: str, domain: str) -> str | None:
+        nonlocal refused
+        try:
+            return _address(local, domain)
+        except _DomainRefused as error:
+            refused = refused or str(error)
+            return ""  # Not used, but not a sign that the header is malformed either.
+
     parsed: Any = _REGISTRY("to", value)
-    found = [_address(item.username, item.domain) for item in parsed.addresses]
+    found = [usable(item.username, item.domain) for item in parsed.addresses]
     clean = None not in found
     if not clean:
         # "boss@own.example <x@other.example>" parses as the boss. Believe the brackets.
-        bracketed = [_address(*token.rpartition("@")[::2]) for token in _LINK_TOKEN.findall(value)]
+        bracketed = [usable(*token.rpartition("@")[::2]) for token in _LINK_TOKEN.findall(value)]
         alone = len(bracketed) == 1 and value.endswith(">")
         found = bracketed if alone else found + bracketed
-    return tuple(dict.fromkeys(item for item in found if item)), clean
+    return _Found(tuple(dict.fromkeys(item for item in found if item)), clean, refused)
 
 
 def _address(local: str, domain: str) -> str | None:
     if not _LOCAL.fullmatch(local) or not local.isprintable() or len(domain) > 253:
         return None
+    if not domain.isascii():
+        domain = _ascii_domain(domain)
     try:
-        ascii_domain = domain.encode("idna").decode("ascii").lower()
+        # ASCII, an xn-- name included, is only checked: nothing in it is converted.
+        domain = domain.encode("idna").decode("ascii").lower()
     except UnicodeError:
         return None
-    return f"{local}@{ascii_domain}" if _DOMAIN.fullmatch(ascii_domain) else None
+    return f"{local}@{domain}" if _DOMAIN.fullmatch(domain) else None
+
+
+def _ascii_domain(domain: str) -> str:
+    """The xn-- form of a domain, if that stands for exactly this domain and no other.
+
+    The stdlib's codec is IDNA 2003 on Unicode 3.2. What it would fold, drop, compose or does not
+    know, such as a sharp s or a newer letter, can be another domain. A plain capital cannot.
+    """
+    shown = ascii(domain)
+    try:
+        converted = domain.encode("idna").decode("ascii")
+        back = converted.encode("ascii").decode("idna")
+    except UnicodeError:
+        raise _DomainRefused(f"the domain {shown} cannot be converted to ASCII") from None
+    # Only letters that upper() gives back: not the Kelvin sign, the long s or a capital sharp s.
+    folded = "".join(c.lower() if c.lower().upper() == c else c for c in domain)
+    same = folded == "".join(c.lower() if c.isascii() else c for c in back)
+    if not same or any(stringprep.in_table_a1(c) for c in domain):
+        raise _DomainRefused(
+            f"the domain {shown} changes or is ambiguous in ASCII; use its xn-- form"
+        )
+    for label in domain.split("."):
+        names = (unicodedata.name(c, "").partition(" ")[0] for c in label if c.isalpha())
+        if len(_ALIKE.intersection(names)) > 1:
+            raise _DomainRefused(
+                f"the domain {shown} mixes scripts that look alike; use its xn-- form"
+            )
+    return converted
 
 
 def _plain_text(root: RawMessage) -> str:

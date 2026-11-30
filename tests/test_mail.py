@@ -507,3 +507,72 @@ def test_normalize_address_rejects_anything_ambiguous(value: str) -> None:
 def test_normalize_address_rejects_what_breaks_the_parser(value: str) -> None:
     with pytest.raises(ValueError):
         normalize_address(value)
+
+
+REFUSED = {
+    "sharp s": "fa\u00df.example",
+    "final sigma": "\u03c3\u03bf\u03c2.example",
+    "full width": "\uff46ass.example",
+    "kelvin sign": "\u212aey.example",
+    "ideographic stop": "fass\u3002example",
+    "zero width joiner": "fa\u200dss.example",
+    "decomposed": "bu\u0308cher.example",
+    "capital sharp s": "FA\u1e9e.example",
+    "dotted capital i": "\u0130x.example",
+    "newer than the codec": "\u2c65ss.example",
+    "homograph": "p\u0430per.example",
+    "homograph in a subdomain": "mail.p\u0430per.example",
+}
+
+
+@pytest.mark.parametrize("domain", REFUSED.values(), ids=REFUSED.keys())
+def test_a_domain_that_conversion_would_change_or_confuse_is_refused(
+    tmp_path: Path, domain: str
+) -> None:
+    with pytest.raises(ValueError, match="domain .* (changes|cannot be|mixes)") as refused:
+        normalize_address(f"desk@{domain}")
+    assert str(refused.value).isascii()  # a lookalike must not be shown as what it looks like
+    headers = (
+        f"From: Desk <desk@{domain}>\nReply-To: <desk@{domain}>, <else@other.example>\n"
+        f"To: sam@paper.example, <desk@{domain}>\nCc: desk@{domain}, jo@paper.example\n"
+    )
+    message = read_one(tmp_path, eml(headers=headers))
+    assert message.sender is None
+    assert message.reply_to == ()  # never the rest of a list the sender gave as a whole
+    assert message.to == ("sam@paper.example",)
+    assert message.cc == ("jo@paper.example",)
+    notices = read_mailbox(tmp_path).notices
+    assert "messages with an address not used, its domain does not convert exactly: 1" in notices
+
+
+def test_a_refused_sender_does_not_give_way_to_another_in_the_header(tmp_path: Path) -> None:
+    headers = "From: desk@fa\u00df.example, jo@paper.example\nTo: sam@paper.example\n"
+    assert read_one(tmp_path, eml(headers=headers)).sender is None
+
+
+def test_an_own_address_cannot_stand_in_for_a_refused_one(tmp_path: Path) -> None:
+    headers = "From: sam@paper.example <x@fa\u00df.example>\nTo: jo@paper.example\n"
+    assert read_one(tmp_path, eml(headers=headers)).sender is None
+
+
+@pytest.mark.parametrize(
+    ("domain", "expected"),
+    [
+        ("Paper.EXAMPLE", "paper.example"),
+        ("xn--fa-hia.example", "xn--fa-hia.example"),  # the IDNA2008 form of a sharp s
+        ("XN--BCHER-KVA.example", "xn--bcher-kva.example"),
+        ("xn--pper-6cd.example", "xn--pper-6cd.example"),
+        ("b\u00fccher.EXAMPLE", "xn--bcher-kva.example"),
+        ("B\u00dcCHER.example", "xn--bcher-kva.example"),
+        ("\u0441\u043e\u0441\u043e.example", "xn--n1aahb.example"),
+        ("\u4f8b\u3048.example", "xn--r8jz45g.example"),
+    ],
+)
+def test_domains_that_convert_exactly_keep_working(
+    tmp_path: Path, domain: str, expected: str
+) -> None:
+    assert normalize_address(f"desk@{domain}") == f"desk@{expected}"
+    headers = f"From: desk@{domain}\nReply-To: desk@{domain}\nTo: sam@paper.example\n"
+    message = read_one(tmp_path, eml(headers=headers))
+    assert (message.sender, message.reply_to) == (f"desk@{expected}", (f"desk@{expected}",))
+    assert not any("address" in notice for notice in read_mailbox(tmp_path).notices)

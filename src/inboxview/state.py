@@ -46,6 +46,10 @@ class StateError(OSError):
     """The state could not be read, locked or saved; nothing was changed."""
 
 
+class UnreadableError(StateError, ValueError):
+    """Not every message of the conversation could be read, so the user's call was refused."""
+
+
 class UnknownLetterError(LookupError):
     """No visible conversation has this letter."""
 
@@ -111,6 +115,7 @@ def transact(
     now: datetime,
     action: tuple[Action, str] | None,
     incomplete: bool,
+    expected: str | None = None,
     drafted: int = 0,
 ) -> tuple[tuple[Entry, ...], tuple[Activity, ...], Today, tuple[str, ...]]:
     day = now.date()
@@ -120,6 +125,8 @@ def transact(
     notices: list[str] = []
     with _lock(path.with_suffix(".lock")):
         before = _read(path)
+        if expected is not None and _fingerprint(before) != expected:
+            raise StateError("the mailbox changed meanwhile, so nothing was changed; look again")
         state = _State(1, 1, {}, [], day, 0, 0, 0) if before is None else _decode(path, before)
         if state.day != day:
             state.day, state.judged, state.cleared, state.drafts = day, 0, 0, 0
@@ -145,6 +152,18 @@ def transact(
     return entries, tuple(state.activity), today, tuple(notices)
 
 
+def fingerprint(root: Path, state_home: Path) -> str:
+    """What the state is now. A call made on mail read before another commit is refused."""
+    path = _state_path(root, state_home)
+    # Under the lock: on Windows an open reader would make another process's replace fail.
+    with _lock(path.with_suffix(".lock")):
+        return _fingerprint(_read(path))
+
+
+def _fingerprint(data: bytes | None) -> str:
+    return "none" if data is None else hashlib.sha256(data).hexdigest()
+
+
 def _letter(index: int) -> str:
     letters = ""
     while index > 0:
@@ -164,14 +183,53 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _content(message: Message) -> str:
+    """What makes this the message it was, whatever a mail client has since done to the file.
+
+    It covers the Message-ID, From, Date, Subject and body as inboxview reads them, and nothing
+    else: not the file's name or flags, not a header such as Status, and not the recipients.
+    ``Message.id`` is a digest of the whole file and stays what JSON, evidence and eval use.
+    """
+    sent = message.sent_at.isoformat() if message.sent_at else None
+    parts = [message.mid, message.from_header, sent, message.subject, message.body]
+    return "content:" + _digest(json.dumps(parts))
+
+
+class _Known:
+    """Which conversation each message belongs to.
+
+    An entry of ``seen`` is "FILE CONTENT", the two identities of one message, or only "FILE" for
+    one seen before there was a content identity and for a copy of a message that has it already.
+    """
+
+    def __init__(self, state: _State, messages: list[Message]) -> None:
+        self.owner: dict[str, str] = {}
+        for key, thread in state.threads.items():
+            self.owner.update((part, key) for entry in thread.seen for part in entry.split(" "))
+        self.parts: dict[str, list[str]] = {}
+        claimed: set[str] = set()
+        # Of several copies, the one whose file is known is the message. The rest are new ones.
+        for m in sorted(messages, key=lambda m: (m.id not in self.owner, m.id)):
+            content = _content(m)
+            here, there = self.owner.get(m.id), self.owner.get(content)
+            mine = content not in claimed and (here is None or there in (None, here))
+            self.parts[m.id] = [m.id, content] if mine else [m.id]
+            if mine:
+                claimed.add(content)
+
+    def thread(self, message: Message) -> str | None:
+        found = (self.owner.get(part) for part in self.parts[message.id])
+        return next((key for key in found if key is not None), None)
+
+
 def _reconcile(
     state: _State, groups: tuple[tuple[Message, ...], ...], notices: list[str]
 ) -> list[tuple[_Thread, list[Message], Decision | None]]:
     """Each visible conversation with its messages and what was decided about it before."""
-    owner = {mid: key for key, t in state.threads.items() for mid in t.seen}
+    known = _Known(state, [m for group in groups for m in group])
     placed: list[tuple[set[str], list[Message]]] = []
     for group in groups:
-        keys = {owner[m.id] for m in group if m.id in owner}
+        keys = {key for m in group if (key := known.thread(m)) is not None}
         messages = list(group)
         # A conversation that now reads as several groups keeps its one letter.
         for other in [p for p in placed if p[0] & keys]:
@@ -192,10 +250,12 @@ def _reconcile(
             _merge(first, rest, notices)
             for joined in rest:
                 del state.threads[joined.id]
-        ids = {m.id for m in messages}
-        if not ids <= set(first.seen):
+        if any(known.thread(m) is None for m in messages):
             first.override = None
-        first.seen = sorted(ids.union(first.seen))
+        present = {part for m in messages for part in known.parts[m.id]}
+        # An edited file takes the place of the one it was.
+        kept = [entry for entry in first.seen if not present.intersection(entry.split(" "))]
+        first.seen = sorted([*kept, *(" ".join(known.parts[m.id]) for m in messages)])
         visible.append((first, messages, previous))
     return visible
 
@@ -314,8 +374,11 @@ def _act(
         hint = "; the mailbox could not be read completely" if incomplete else ""
         raise UnknownLetterError(f"no conversation {letter!r}{hint}")
     thread, conversation, cache = found[0]
-    if incomplete and not set(thread.seen) <= {m.id for m in conversation.messages}:
-        raise StateError(f"only part of {letter!r} could be read, so nothing was changed")
+    present = {m.id for m in conversation.messages}
+    if incomplete and any(present.isdisjoint(entry.split(" ")) for entry in thread.seen):
+        raise UnreadableError(
+            f"not every message of {letter!r} could be read, so nothing was changed"
+        )
     if thread.override is not None and thread.override.action == call:
         return
     previous = thread.effective()
@@ -404,7 +467,7 @@ def _decode(path: Path, data: bytes) -> _State:
     except (ValueError, TypeError, RecursionError) as error:
         raise _broken(path, error) from error
     letters = [x for t in state.threads.values() for x in (t.letter, *t.aliases)]
-    seen = [mid for t in state.threads.values() for mid in t.seen]
+    seen = [part for t in state.threads.values() for entry in t.seen for part in entry.split(" ")]
     if (
         state.version != 1
         or len(state.activity) > MAX_ACTIVITY
