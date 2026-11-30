@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
+from inboxview.claude import UsageLimit
 from inboxview.mail import read_mailbox
-from inboxview.model import SCHEMA_VERSION, WAITING, Action, Backend, Entry, Snapshot
-from inboxview.rules import ASK_RULES
-from inboxview.state import transact
+from inboxview.model import (
+    SCHEMA_VERSION,
+    WAITING,
+    Action,
+    Backend,
+    BackendError,
+    BackendName,
+    Conversation,
+    Decision,
+    Entry,
+    Snapshot,
+)
+from inboxview.replay import ReplayMiss
+from inboxview.rules import ASK_RULES, RulesBackend
+from inboxview.state import NotAsked, transact
 from inboxview.threads import group_messages
 
 
@@ -21,6 +36,7 @@ def build_snapshot(
     now: datetime,
     demo: bool = False,
     action: tuple[Action, str] | None = None,
+    drafted: int = 0,
 ) -> Snapshot:
     read = read_mailbox(root)
     entries, activity, today, notices = transact(
@@ -32,6 +48,7 @@ def build_snapshot(
         now=now,
         action=action,
         incomplete=read.incomplete,
+        drafted=drafted,
     )
     return Snapshot(
         SCHEMA_VERSION,
@@ -42,7 +59,82 @@ def build_snapshot(
         today,
         read.skipped,
         read.incomplete,
-        read.notices + notices,
+        read.notices + notices + _whose_call(entries),
+    )
+
+
+class Triage(NamedTuple):
+    snapshot: Snapshot
+    missed: frozenset[str]  # revisions a replay had no answer for
+    calls: int
+
+
+class _Collected:
+    """Answers got while the state was unlocked, handed over while it is locked."""
+
+    def __init__(self, name: BackendName, answers: dict[str, Decision | BackendError]) -> None:
+        self.name, self.answers = name, answers
+
+    def judge(self, conversation: Conversation, *, own: frozenset[str]) -> Decision:
+        answer = self.answers.get(conversation.revision, NotAsked())
+        if isinstance(answer, BackendError):
+            raise answer
+        return answer
+
+
+def triage(
+    root: Path,
+    *,
+    state_home: Path,
+    own: frozenset[str],
+    backend: Backend,
+    now: datetime,
+    limit: int | None = None,
+) -> Triage:
+    """Ask the backend about what only the rules have judged, newest first."""
+
+    def look(judge: Backend) -> Snapshot:
+        return build_snapshot(root, state_home=state_home, own=own, backend=judge, now=now)
+
+    # The user's own calls are final, so nothing is asked about those.
+    entries = look(RulesBackend()).entries
+    pending = [e.conversation for e in entries if e.decision.actor == "rules"]
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    pending.sort(key=lambda c: max(m.sent_at or oldest for m in c.messages), reverse=True)
+    pending = pending[:limit]
+    answers: dict[str, Decision | BackendError] = {}
+    calls, stopped = 0, ""
+    for conversation in pending:
+        calls += 1
+        try:
+            answers[conversation.revision] = backend.judge(conversation, own=own)
+        except UsageLimit:
+            stopped = "usage limit reached"
+        except KeyboardInterrupt:
+            stopped = "interrupted"
+        except Exception as error:
+            failed = error if isinstance(error, BackendError) else None
+            answers[conversation.revision] = failed or BackendError(type(error).__name__)
+        if stopped:
+            break
+    snapshot = look(_Collected(backend.name, answers))
+    if stopped:
+        left = len(pending) - len(answers)
+        notice = f"{backend.name} stopped: {stopped}; the rules' answer stands for {left}"
+        snapshot = replace(snapshot, notices=(*snapshot.notices, notice))
+    missed = frozenset(r for r, found in answers.items() if isinstance(found, ReplayMiss))
+    return Triage(snapshot, missed, calls)
+
+
+def _whose_call(entries: tuple[Entry, ...]) -> tuple[str, ...]:
+    """Who put a row in NEEDS YOU when the rules did not. CLEARED rows name their actor."""
+    waiting = sorted((e for e in entries if e.decision.kind in WAITING), key=_display_order)
+    names = {
+        whose: [e.conversation.letter for e in waiting if e.decision.actor == actor]
+        for actor, whose in (("claude", "Claude's"), ("user", "your"))
+    }
+    return tuple(
+        f"NEEDS YOU by {w} call: {', '.join(found)}" for w, found in names.items() if found
     )
 
 

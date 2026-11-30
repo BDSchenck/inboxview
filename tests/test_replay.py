@@ -1,0 +1,222 @@
+"""Recorded answers: what is written down, what is found again, and how a miss is scored."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from inboxview import cli, replay
+from inboxview.claude import ModelBackend, UsageLimit
+from inboxview.demo import materialize_dev
+from inboxview.mail import read_mailbox
+from inboxview.model import BackendError
+from inboxview.replay import RecordingBackend, ReplayBackend, ReplayMiss, recording_key
+
+ANSWER = {"kind": "fyi", "quote": "boxes", "message": "m1"}
+
+
+class Fake(ModelBackend):
+    name = "claude"
+    model = "claude-haiku-5-5"
+
+    def __init__(self, answer: Any = None, stop_after: int | None = None) -> None:
+        self.answer, self.stop_after, self.calls = answer, stop_after, 0
+
+    def raw(self, system: str, schema: str, prompt: str) -> dict[str, Any]:
+        self.calls += 1
+        if self.stop_after is not None and self.calls > self.stop_after:
+            raise UsageLimit("usage limit reached")
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        if self.answer is not None:
+            return dict(self.answer)
+        # A quote that is certain to be there: the first words of the first message with any.
+        shown = json.loads(prompt)["messages"]
+        message = next((m for m in shown if m["wrote"]), shown[0])
+        quote = " ".join(message["wrote"].split(" … ")[0].split()[:3])
+        return {"kind": "reply", "quote": quote, "message": message["id"]}
+
+
+def test_a_recorded_answer_is_replayed(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    recording = RecordingBackend(Fake(ANSWER), path)
+    assert (recording.name, recording.model) == ("claude", "claude-haiku-5-5")
+    assert recording.raw("s", "{}", "prompt") == ANSWER
+    played = ReplayBackend(path, "claude-haiku-5-5")
+    assert played.name == "replay" and played.raw("s", "{}", "prompt") == ANSWER
+
+
+def test_the_key_covers_the_model_the_system_prompt_the_schema_and_the_prompt(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "r.jsonl"
+    RecordingBackend(Fake(ANSWER), path).raw("s", "{}", "p")
+    for asked in (("S", "{}", "p"), ("s", "[]", "p"), ("s", "{}", "P")):
+        with pytest.raises(ReplayMiss, match="no recorded answer"):
+            ReplayBackend(path, "claude-haiku-5-5").raw(*asked)
+    with pytest.raises(ReplayMiss):
+        ReplayBackend(path, "claude-opus-5-5").raw("s", "{}", "p")
+    # Framed, so that text cannot move from one part to the next and keep the key.
+    assert recording_key("ab", "c", "", "") != recording_key("a", "bc", "", "")
+    assert len(recording_key("m", "s", "{}", "p")) == 64
+
+
+def test_only_the_key_and_the_answer_are_written(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    RecordingBackend(Fake(ANSWER), path).raw("system words", "schema words", "mail words")
+    text = path.read_text(encoding="utf-8")
+    assert "words" not in text and text.endswith("\n") and text.count("\n") == 1
+    assert set(json.loads(text)) == {"key", "answer"}
+    assert json.loads(text)["answer"] == ANSWER
+
+
+def test_recordings_are_added_to_and_the_latest_wins(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    for kind in ("fyi", "noise"):
+        RecordingBackend(Fake({**ANSWER, "kind": kind}), path).raw("s", "{}", "p")
+    RecordingBackend(Fake(ANSWER), path).raw("s", "{}", "other")
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 3
+    assert ReplayBackend(path, "claude-haiku-5-5").raw("s", "{}", "p")["kind"] == "noise"
+
+
+def test_a_failure_is_passed_on_and_not_recorded(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    for error in (BackendError("no"), UsageLimit("usage limit reached")):
+        with pytest.raises(type(error)):
+            RecordingBackend(Fake(error), path).raw("s", "{}", "p")
+    assert not path.exists()
+
+
+def test_an_answer_that_cannot_be_written_down_is_a_backend_error(tmp_path: Path) -> None:
+    with pytest.raises(BackendError, match="recorded"):
+        RecordingBackend(Fake(ANSWER), tmp_path / "absent" / "r.jsonl").raw("s", "{}", "p")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["nonsense", "[]", "3", '{"key": 1, "answer": {}}', '{"key": "k"}', '{"key":"k","answer":[]}'],
+)
+def test_a_damaged_recording_is_refused_by_line(tmp_path: Path, line: str) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"key": "k", "answer": {}}\n' + line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 2"):
+        ReplayBackend(path, "m")
+
+
+def test_oversized_recordings_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(replay, "MAX_RECORDINGS", 10)
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"key": "k", "answer": {}}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="too large"):
+        ReplayBackend(path, "m")
+
+
+# The command line, over the packaged development set
+
+
+@pytest.fixture
+def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Any:
+    def call(fake: Any, *argv: str) -> tuple[int, str, str]:
+        monkeypatch.setattr(cli, "ClaudeBackend", lambda model: fake or Fake(BackendError("no")))
+        code = cli.main(list(argv))
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    return call
+
+
+def threads(tmp_path: Path) -> int:
+    from inboxview.threads import group_messages
+
+    materialize_dev(tmp_path / "dev")
+    return len(group_messages(read_mailbox(tmp_path / "dev").messages))
+
+
+def count(out: str, label: str) -> int:
+    line = next(x for x in out.splitlines() if x.strip().startswith(label))
+    return int(line.split(label)[1].split()[0])
+
+
+def missing(out: str) -> int:
+    matrix = out.split("CONFUSION")[1].split("PER CLASS")[0].splitlines()[2:6]
+    return sum(int(row.split()[-1]) for row in matrix)
+
+
+def test_eval_scores_claude_and_counts_calls_and_fallbacks(run: Any, tmp_path: Path) -> None:
+    total = threads(tmp_path)
+    code, out, _ = run(Fake(), "eval", "--backend", "claude")
+    assert code == 0 and "BACKEND claude claude-haiku-5-5" in out
+    assert count(out, "calls") == total and count(out, "replay misses") == 0
+    kept = out.count("kept the rules' answer")
+    assert count(out, "fallbacks") == kept and "development set" in out
+
+
+def test_eval_with_a_failing_claude_scores_the_rules_and_says_so(run: Any, tmp_path: Path) -> None:
+    total = threads(tmp_path)
+    code, out, _ = run(Fake(BackendError("no")), "eval", "--backend", "claude")
+    assert code == 0 and count(out, "fallbacks") == total == count(out, "calls")
+    rules = run(None, "eval")[1]
+    assert out.startswith(rules.rstrip("\n"))
+
+
+def test_eval_stops_at_a_usage_limit_and_counts_the_rest_as_fallbacks(
+    run: Any, tmp_path: Path
+) -> None:
+    total = threads(tmp_path)
+    out = run(Fake(stop_after=3), "eval", "--backend", "claude")[1]
+    assert count(out, "calls") == 4 and count(out, "fallbacks") >= total - 3
+    assert "stopped: usage limit reached" in out
+
+
+def test_replaying_a_recorded_eval_gives_the_same_report(run: Any, tmp_path: Path) -> None:
+    path = str(tmp_path / "r.jsonl")
+    code, live, _ = run(Fake(), "eval", "--backend", "claude", "--recordings", path)
+    assert code == 0
+    code, played, _ = run(None, "eval", "--backend", "replay", "--recordings", path)
+    assert code == 0 and count(played, "replay misses") == 0
+    assert played.split("BACKEND")[0] == live.split("BACKEND")[0]
+    assert count(played, "fallbacks") == count(live, "fallbacks")
+
+
+def test_a_replay_miss_is_a_failure_and_not_a_fallback(run: Any, tmp_path: Path) -> None:
+    total = threads(tmp_path)
+    empty = tmp_path / "none.jsonl"
+    empty.write_text("", encoding="utf-8")
+    code, out, _ = run(None, "eval", "--backend", "replay", "--recordings", str(empty))
+    assert code == 0 and count(out, "replay misses") == total and count(out, "fallbacks") == 0
+    assert missing(out) == total and "0.00 (0/" in out.split("class accuracy")[1].splitlines()[0]
+    assert out.count("got missing") == total
+
+
+def test_one_miss_among_recorded_answers_fails_one_thread(run: Any, tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    run(Fake(), "eval", "--backend", "claude", "--recordings", str(path))
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(lines[1:]), encoding="utf-8")
+    out = run(None, "eval", "--backend", "replay", "--recordings", str(path))[1]
+    assert (count(out, "replay misses"), missing(out)) == (1, 1)
+
+
+def test_triage_shows_a_replay_miss_and_keeps_the_rules_answer(
+    run: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = tmp_path.resolve() / "box"
+    box.mkdir()
+    (box / "1.eml").write_bytes(
+        b"From: n@reed.example\r\nTo: sam@paper.example\r\nSubject: S\r\n\r\nBoxes came.\r\n"
+    )
+    monkeypatch.setenv("INBOXVIEW_STATE_DIR", str(tmp_path.resolve() / "state"))
+    monkeypatch.setenv("INBOXVIEW_MAILBOX", str(box))
+    monkeypatch.setenv("INBOXVIEW_ME", "sam@paper.example")
+    monkeypatch.setenv("COLUMNS", "160")
+    empty = tmp_path / "none.jsonl"
+    empty.write_text("", encoding="utf-8")
+    argv = ("triage", "--backend", "replay", "--recordings")
+    code, out, _ = run(None, *argv, str(empty))
+    assert code == 0 and "kept the rules' answer (replay: no recorded answer" in out
+    # Recordings are never put among the mail.
+    code, out, err = run(Fake(), *argv[:2], "claude", "--recordings", str(box / "r.jsonl"))
+    assert code == 1 and "inside the mailbox" in err and not (box / "r.jsonl").exists()

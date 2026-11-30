@@ -50,6 +50,10 @@ class UnknownLetterError(LookupError):
     """No visible conversation has this letter."""
 
 
+class NotAsked(BackendError):
+    """This conversation was not put to the backend, so the rules judge it and nobody failed."""
+
+
 # These four records are the state file: their fields are its keys.
 @dataclass
 class _Override:
@@ -107,6 +111,7 @@ def transact(
     now: datetime,
     action: tuple[Action, str] | None,
     incomplete: bool,
+    drafted: int = 0,
 ) -> tuple[tuple[Entry, ...], tuple[Activity, ...], Today, tuple[str, ...]]:
     day = now.date()
     at = now.astimezone(timezone.utc)
@@ -126,6 +131,7 @@ def transact(
             judged.append((thread, conversation, cache))
         if action is not None:
             _act(state, judged, action, at, incomplete)
+        state.drafts += drafted
         state.activity = state.activity[-MAX_ACTIVITY:]
         after = json.dumps(asdict(state), separators=(",", ":"), default=_stamp).encode()
         if len(after) > MAX_STATE_BYTES:
@@ -221,7 +227,9 @@ def _refresh(
 ) -> _Cache:
     old = thread.cache
     key = _policy_key(own, backend.name)
-    if old is not None and (old.revision, old.policy_key) == (conversation.revision, key):
+    # A model's answer outlives a later look that asks no model, or asks it another way.
+    keys = {key, *(_policy_key(own, n) for n in ("claude", "replay") if old and old.proposal)}
+    if old is not None and old.revision == conversation.revision and old.policy_key in keys:
         if _grounded(conversation, old.baseline) and _grounded(conversation, old.decision):
             return old
     baseline = RulesBackend().judge(conversation, own=own)
@@ -231,6 +239,9 @@ def _refresh(
     if backend.name != "rules":
         try:
             proposal = _accept(conversation, baseline, backend.judge(conversation, own=own))
+        except NotAsked:
+            rules = RulesBackend()
+            return _refresh(state, thread, conversation, previous, own, rules, at, notices)
         except Exception as error:
             # Fail open on anything. Cached as a rules judgement, so the backend is tried next time.
             what = str(error) if isinstance(error, BackendError) else type(error).__name__

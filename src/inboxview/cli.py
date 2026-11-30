@@ -7,33 +7,43 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from io import TextIOWrapper
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 from rich.console import Console
 
 from inboxview import __version__
-from inboxview.app import build_snapshot
-from inboxview.demo import demo_snapshot
-from inboxview.evaluate import evaluate_dev
+from inboxview.app import build_snapshot, triage
+from inboxview.ask import answer
+from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
+from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev
+from inboxview.draft import draft, outside, write_new
+from inboxview.evaluate import evaluate_dev, load_cases, report
 from inboxview.mail import normalize_address
 from inboxview.model import Action, Entry, Snapshot, snapshot_to_dict
 from inboxview.render import render_explanation, render_snapshot, safe
+from inboxview.replay import RecordingBackend, ReplayBackend
 from inboxview.rules import RulesBackend
 
-COMMANDS = {"triage": 0, "explain": 1, "done": 1, "show": 1, "eval": 0}
+COMMANDS = {"triage": 0, "explain": 1, "done": 1, "show": 1, "eval": 0, "ask": 1, "draft": 1}
 
 USAGE = """\
 inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json]
-       inboxview triage [--backend rules] [--json]
+       inboxview triage [--backend rules|claude|replay] [--limit N] [--json]
        inboxview explain LETTER
        inboxview done LETTER
        inboxview show LETTER
+       inboxview ask "QUESTION" [--backend claude|replay]
+       inboxview draft LETTER [--body TEXT] [--out PATH] [--backend claude|replay]
        inboxview --demo [--json]
-       inboxview eval"""
+       inboxview eval [--backend rules|claude|replay]
+       with --backend claude|replay: [--model M] [--recordings PATH]"""
 
 EPILOG = """\
+The claude backend runs your own claude command, which sends mail to Claude under your account.
 Every command except --demo and eval needs a mailbox and your own address, from the flags or
 from INBOXVIEW_MAILBOX and INBOXVIEW_ME (comma-separated). Nothing is ever written to the mailbox;
 letters and your own calls are kept in INBOXVIEW_STATE_DIR or your user state directory."""
@@ -56,7 +66,12 @@ def _parser() -> argparse.ArgumentParser:
         help="print the whole snapshot, including addresses and message text",
     )
     parser.add_argument("--demo", action="store_true", help="a synthetic mailbox, offline")
-    parser.add_argument("--backend", choices=["rules"], help="what judges new mail (triage)")
+    parser.add_argument("--backend", choices=["rules", "claude", "replay"], help="what judges")
+    parser.add_argument("--model", help=f"the Claude model (default {DEFAULT_MODEL})")
+    parser.add_argument("--recordings", metavar="PATH", help="answers to replay or to add to")
+    parser.add_argument("--limit", type=int, metavar="N", help="judge at most N (triage)")
+    parser.add_argument("--body", metavar="TEXT", help="your own words; asks no model (draft)")
+    parser.add_argument("--out", metavar="PATH", help="a new file for the draft")
     parser.add_argument("--version", action="version", version=f"inboxview {__version__}")
     return parser
 
@@ -81,6 +96,73 @@ def _find(snapshot: Snapshot, letter: str) -> Entry | None:
     return next((e for e in snapshot.entries if e.conversation.letter == letter), None)
 
 
+def _check_options(args: argparse.Namespace, command: str, parser: argparse.ArgumentParser) -> None:
+    """Refuse an option that would otherwise be ignored."""
+    asks = command in ("ask", "draft")
+    if args.backend and not asks and command not in ("triage", "eval"):
+        parser.error("--backend goes with triage, ask, draft and eval")
+    args.backend = args.backend or ("claude" if asks else "rules")
+    options = args.model or args.recordings or args.limit is not None
+    if args.backend == "rules" and (asks or options):
+        parser.error("ask, draft and the model options need --backend claude or replay")
+    if args.limit is not None and (command != "triage" or args.limit < 1):
+        parser.error("--limit goes with triage and is at least 1")
+    if (args.body is not None or args.out) and command != "draft":
+        parser.error("--body and --out go with draft")
+    if args.backend == "replay" and not args.recordings:
+        parser.error("--backend replay needs --recordings PATH")
+
+
+def _model_backend(args: argparse.Namespace, mailbox: Path | None) -> ModelBackend | None:
+    if args.backend == "rules":
+        return None
+    backend = ClaudeBackend(args.model or DEFAULT_MODEL)
+    if not args.recordings:
+        return backend
+    path = Path(args.recordings).expanduser().absolute()
+    if mailbox is not None:
+        outside(path, mailbox)
+    if args.backend == "replay":
+        return ReplayBackend(path, backend.model)
+    return RecordingBackend(backend, path)
+
+
+def _evaluate(backend: ModelBackend) -> str:
+    """The development report with a model judging, and what became of its calls."""
+    cases, version = load_cases()
+    with TemporaryDirectory(prefix="inboxview-", ignore_cleanup_errors=True) as temporary:
+        home = Path(temporary).resolve()
+        materialize_dev(home / "mail")
+        mail, state = home / "mail", home / "state"
+        result = triage(mail, state_home=state, own=DEMO_OWN, backend=backend, now=DEMO_NOW)
+    entries = result.snapshot.entries
+    # An unrecorded answer is no answer: its thread is scored as missing, not as the rules' call.
+    scored = [e for e in entries if e.conversation.revision not in result.missed]
+    # Evaluation has no user calls, so whatever is not Claude's is the rules' standing in.
+    fallbacks = sum(e.decision.actor != "claude" for e in scored)
+    lines = [
+        f"BACKEND {backend.name} {backend.model}",
+        f"  calls          {result.calls}",
+        f"  fallbacks      {fallbacks} (scored with the rules' answer)",
+        f"  replay misses  {len(result.missed)} (scored as failures, shown as missing)",
+        *(f"  ! {safe(notice)}" for notice in result.snapshot.notices),
+    ]
+    return "\n".join([report(cases, scored, version), "", *lines])
+
+
+def _ask(question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]) -> str:
+    found = answer(question, [e.conversation for e in shown.entries], backend.raw, own=own)
+    if found.refused:
+        return found.reason
+    lines = []
+    for claim in found.claims:
+        sent = claim.message.sent_at
+        when = f"{sent.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if sent else "undated"
+        who = safe(claim.message.from_header) or "unknown sender"
+        lines += [safe(claim.text), f"  “{safe(claim.quote)}”  {who}, {when}"]
+    return "\n".join(lines)
+
+
 def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentParser) -> int:
     command = words[0] if words else "triage"
     if command not in COMMANDS:
@@ -88,16 +170,16 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
     if len(words) - 1 > COMMANDS[command]:
         parser.error(f"unexpected argument: {safe(words[-1])}")
     if len(words) - 1 < COMMANDS[command] and words:
-        parser.error(f"{command} needs a letter")
+        parser.error(f"{command} needs a {'question' if command == 'ask' else 'letter'}")
     if args.demo and (words or args.mailbox or args.me):
         parser.error("--demo takes no command, mailbox or address")
     if args.json and command != "triage":
         parser.error("--json goes with the readout, triage and --demo")
-    if args.backend and words != ["triage"]:
-        parser.error("--backend goes with triage")
+    _check_options(args, words[0] if words else "", parser)
 
     if command == "eval":
-        print(evaluate_dev())
+        judge = _model_backend(args, None)
+        print(_evaluate(judge) if judge else evaluate_dev())
         return 0
 
     letter = words[1].lower() if len(words) > 1 else ""
@@ -119,19 +201,44 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
             own = frozenset(normalize_address(a) for a in addresses)
         except ValueError as error:
             parser.error(f"not a usable --me address: {safe(str(error))}")
+        root = Path(mailbox).expanduser().absolute()
+        home, now = _state_home(), datetime.now().astimezone()
+        judge = _model_backend(args, root)
+
+        def look(**more: Any) -> Snapshot:
+            rules = RulesBackend()
+            return build_snapshot(root, state_home=home, own=own, backend=rules, now=now, **more)
+
         try:
-            snapshot = build_snapshot(
-                Path(mailbox).expanduser().absolute(),
-                state_home=_state_home(),
-                own=own,
-                backend=RulesBackend(),
-                now=datetime.now().astimezone(),
-                action=action,
-            )
+            if command == "triage" and judge is not None:
+                snapshot = triage(
+                    root, state_home=home, own=own, backend=judge, now=now, limit=args.limit
+                ).snapshot
+            else:
+                snapshot = look(action=action)
         except LookupError:
             if action is None:
                 raise
             return _error(f"no conversation {letter}", 2)
+        if command == "ask":
+            assert judge is not None
+            print(_ask(words[1], snapshot, judge, own))
+            return 0
+        if command == "draft":
+            assert judge is not None
+            entry = _find(snapshot, letter)
+            if entry is None:
+                return _error(f"no conversation {letter}", 2)
+            out = Path(args.out) if args.out else None
+            if out is not None and os.path.lexists(outside(out, root)):
+                return _error("that file already exists", 1)
+            text = draft(entry, own, judge.raw, args.body).text()
+            if out is not None:
+                write_new(out, root, text)
+                text = f"draft written to {safe(str(out))}\n"
+            print(text, end="")
+            look(drafted=1)
+            return 0
 
     console = Console(markup=False, highlight=False, emoji=False)
     if args.json:
