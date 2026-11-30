@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - run: python -m mypy
+      - run: python -m pytest
+      - run: python -m build
+      - name: Smoke-test the installed wheel outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh"
+          bin="$RUNNER_TEMP/fresh/bin"
+          [ -d "$bin" ] || bin="$RUNNER_TEMP/fresh/Scripts"
+          "$bin/python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$bin/inboxview" --version
+          "$bin/inboxview" --demo > demo.txt
+          "$bin/inboxview" --demo --json > demo.json
+          "$bin/inboxview" eval > eval.txt
+          grep -q "NEEDS YOU" demo.txt
+          grep -q "development set" eval.txt
+          "$bin/python" - <<'EOF'
+          import json
+          from importlib.resources import files
+
+          package = files("inboxview")
+          assert (package / "py.typed").is_file()
+          labels = (package / "data" / "dev" / "labels.jsonl").read_text(encoding="utf-8")
+          with open("demo.json", encoding="utf-8") as f:
+              snapshot = json.load(f)
+          entries = snapshot["entries"]
+          members = [m for line in labels.splitlines() for m in json.loads(line)["members"]]
+          shown = [m for e in entries for m in e["conversation"]["messages"]]
+          assert len(shown) == len(members), (len(shown), len(members))
+          assert {e["decision"]["kind"] for e in entries} == {"reply", "decide", "fyi", "noise"}
+          for e in entries:
+              messages = {m["id"]: m for m in e["conversation"]["messages"]}
+              for q in e["decision"]["evidence"]:
+                  text = messages[q["message_id"]][q["field"]]
+                  assert text[q["start"] : q["end"]] == q["quote"]
+          assert any(e["decision"]["evidence"] for e in entries)
+          EOF

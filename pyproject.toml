@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "inboxview"
 version = "0.1.0"
 description = "A live terminal readout of who is waiting on you in a mailbox."
+readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -20,6 +21,9 @@ inboxview = "inboxview.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/inboxview"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests"]
 
 [tool.mypy]
 strict = true
