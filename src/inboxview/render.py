@@ -110,6 +110,11 @@ def _color(message: Message) -> str:
     return _COLORS[zlib.crc32(key.encode("utf-8", "replace")) % len(_COLORS)]
 
 
+def entry_color(entry: Entry) -> str:
+    """The colour the readout gives the person a conversation is with."""
+    return _color(_subject_of(entry))
+
+
 def _title(entry: Entry) -> str:
     return safe(_subject_of(entry).subject) or "(no subject)"
 
@@ -306,6 +311,129 @@ def render_snapshot(snapshot: Snapshot, *, width: int) -> RenderableType:
     return _Renderer(snapshot, width).render()
 
 
+# --------------------------------------------------------------------------- full screen
+
+SELECTED = "on #303030"
+# What gives way, in this order, until the readout fits: ACTIVITY lines, CLEARED rows, lines under a
+# waiting row.
+_FITS = ((True, 2, 8), (True, 2, 3), (False, 2, 3), (False, 1, 3), (False, 1, 1), (False, 0, 1))
+
+
+def reading_order(snapshot: Snapshot) -> list[str]:
+    """Conversation ids in the order the readout lists them, top to bottom."""
+    waiting = [e.conversation.id for e in snapshot.entries if e.decision.kind in WAITING]
+    groups: dict[str, list[str]] = {}
+    for entry in snapshot.entries:
+        if entry.decision.kind not in WAITING:
+            groups.setdefault(entry.decision.reason, []).append(entry.conversation.id)
+    return waiting + [i for group in groups.values() for i in group]
+
+
+def render_layout(
+    snapshot: Snapshot,
+    *,
+    width: int,
+    height: int,
+    selected: str | None = None,
+    hint: str | None = None,
+    keys: bool = True,
+) -> RenderableType:
+    """The readout in exactly ``height`` lines, with one conversation highlighted."""
+    layout = _Layout(snapshot, width, selected)
+    if width < MIN_WIDTH:
+        return layout.render()
+    room = max(height - 1, 1)
+    lines: list[Text] = []
+    for rows, said, acts in _FITS:
+        lines = layout.lines(rows, said, acts, None)
+        if len(lines) <= room:
+            break
+    else:
+        lines = layout.lines(False, 0, 1, room)
+        if len(lines) > room:  # a very short screen: keep the selected row on it
+            top = max(0, min(layout.marked - room + 1, len(lines) - room))
+            lines = lines[top : top + room]
+    lines += [Text("")] * (room - len(lines))
+    does = "↑↓ select · Enter why · q quit" if keys else "Ctrl+C quits"
+    return Group(*lines, _clip(Text(safe(hint) if hint else does, style=DIM), width))
+
+
+class _Layout(_Renderer):
+    def __init__(self, snapshot: Snapshot, width: int, selected: str | None) -> None:
+        super().__init__(snapshot, width)
+        self.selected = selected
+        self.marked = 0  # the line the selected conversation starts on
+
+    def lines(self, rows: bool, said: int, acts: int, room: int | None) -> list[Text]:
+        needs = [self._waiting_row(e, said) for e in self.waiting]
+        rest = [
+            *self._section("CLEARED", self._cleared(rows)),
+            *self._section("ACTIVITY", self.activity()[:acts]),
+            *self._section("TODAY", [self.today()]),
+        ]
+        head = [self.header(), *self.notices()]
+        body = [line for row in needs for line in row] or self.needs_you()
+        if room is not None and needs:
+            body = self._window(needs, room - len(head) - len(rest) - 2)
+        lines = [*head, *self._section("NEEDS YOU", body), *rest]
+        self.marked = next((i for i, line in enumerate(lines) if line.style == SELECTED), 0)
+        return lines
+
+    def _section(self, title: str, body: list[Text]) -> list[Text]:
+        return [Text(""), _rule(title, self.width), *body]
+
+    def _mark(self, entry: Entry, lines: list[Text]) -> list[Text]:
+        if entry.conversation.id != self.selected:
+            return lines
+        marked = []
+        for line in lines:
+            line.truncate(self.width, pad=True)
+            marked.append(Text.assemble(line, style=SELECTED))
+        return marked
+
+    def _waiting_row(self, entry: Entry, said: int) -> list[Text]:
+        # The one-shot readout's own lines for this row, less the ones there is no room for.
+        everyone, self.waiting = self.waiting, [entry]
+        lines = self.needs_you()
+        self.waiting = everyone
+        request = _request(entry)
+        under = self._said(entry, request)
+        kept = under if said == 2 else under[:said] if request else []
+        return self._mark(entry, lines[: len(lines) - len(under)] + kept)
+
+    def _window(self, needs: list[list[Text]], room: int) -> list[Text]:
+        """As many waiting rows as there is room for, around the selected one."""
+        ids = [e.conversation.id for e in self.waiting]
+        count = max((room - 1) // len(needs[0]), 1)
+        at = ids.index(self.selected) if self.selected in ids else 0
+        first = max(0, min(at - count // 2, len(needs) - count))
+        shown = needs[first : first + count]
+        more = Text(f"… {len(needs) - len(shown)} more waiting", style=DIM)
+        return [line for row in shown for line in row] + [more]
+
+    def _cleared(self, rows: bool) -> list[Text]:
+        groups: dict[str, list[Entry]] = {}
+        for entry in self.cleared:
+            groups.setdefault(entry.decision.reason, []).append(entry)
+        full = rows and self.width >= NARROW
+        lines: list[Text] = []
+        for reason, entries in groups.items():
+            # Flagged mail always has its own row, and so does the one being selected.
+            own = [
+                e
+                for e in entries
+                if full or e.decision.suspicious or e.conversation.id == self.selected
+            ]
+            heading = Text.assemble((_reason(reason), "bold"), (f"  ·  {len(entries)}", DIM))
+            short = [e.conversation.letter for e in entries if e not in own]
+            if short:
+                heading.append("  ·  " + " ".join(short), style=DIM)
+            lines.append(_clip(heading, self.width))
+            for entry in own:
+                lines += self._mark(entry, [self._cleared_row(entry)])
+        return lines or [Text("nothing cleared", style=DIM)]
+
+
 # --------------------------------------------------------------------------- explain
 
 
@@ -330,6 +458,7 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
     decision, baseline = entry.decision, entry.baseline
     lines = [
         Text.assemble((entry.conversation.letter, "bold"), "  ", _title(entry)),
+        Text(f"from {safe(_subject_of(entry).from_header) or 'unknown sender'}", style=DIM),
         Text(""),
         Text.assemble((decision.kind, "bold"), f", because {_because(entry, decision)}."),
     ]

@@ -8,10 +8,11 @@ import os
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from functools import partial
 from io import TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, NamedTuple, TextIO
 
 from rich.console import Console
 
@@ -19,26 +20,38 @@ from inboxview import __version__
 from inboxview.app import build_snapshot, triage
 from inboxview.ask import answer
 from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
-from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev
+from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev, play
 from inboxview.draft import draft, outside, write_new
 from inboxview.evaluate import evaluate_dev, load_cases, report
 from inboxview.mail import normalize_address
+from inboxview.manager import launch
 from inboxview.model import Action, Entry, Snapshot, snapshot_to_dict
 from inboxview.render import render_explanation, render_snapshot, safe
 from inboxview.replay import RecordingBackend, ReplayBackend
 from inboxview.rules import RulesBackend
+from inboxview.watch import Shown, run_watch, signature
 
-COMMANDS = {"triage": 0, "explain": 1, "done": 1, "show": 1, "eval": 0, "ask": 1, "draft": 1}
+COMMANDS = {
+    "triage": 0,
+    "explain": 1,
+    "done": 1,
+    "show": 1,
+    "eval": 0,
+    "ask": 1,
+    "draft": 1,
+    "manager": 0,
+}
 
 USAGE = """\
-inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json]
+inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json | --watch]
        inboxview triage [--backend rules|claude|replay] [--limit N] [--json]
        inboxview explain LETTER
        inboxview done LETTER
        inboxview show LETTER
        inboxview ask "QUESTION" [--backend claude|replay]
        inboxview draft LETTER [--body TEXT] [--out PATH] [--backend claude|replay]
-       inboxview --demo [--json]
+       inboxview manager [--no-split]
+       inboxview --demo [--with-manager | --json]
        inboxview eval [--backend rules|claude|replay]
        with --backend claude|replay: [--model M] [--recordings PATH]"""
 
@@ -65,15 +78,32 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the whole snapshot, including addresses and message text",
     )
+    parser.add_argument(
+        "--watch", action="store_true", help="full screen: arrows select, Enter explains, q quits"
+    )
     parser.add_argument("--demo", action="store_true", help="a synthetic mailbox, offline")
+    parser.add_argument(
+        "--with-manager", action="store_true", help="a scripted session beside it (--demo)"
+    )
     parser.add_argument("--backend", choices=["rules", "claude", "replay"], help="what judges")
     parser.add_argument("--model", help=f"the Claude model (default {DEFAULT_MODEL})")
     parser.add_argument("--recordings", metavar="PATH", help="answers to replay or to add to")
     parser.add_argument("--limit", type=int, metavar="N", help="judge at most N (triage)")
     parser.add_argument("--body", metavar="TEXT", help="your own words; asks no model (draft)")
     parser.add_argument("--out", metavar="PATH", help="a new file for the draft")
+    parser.add_argument("--no-split", action="store_true", help="open no pane (manager)")
+    parser.add_argument("--state-dir", metavar="PATH", help="where letters and calls are kept")
     parser.add_argument("--version", action="version", version=f"inboxview {__version__}")
     return parser
+
+
+class Setting(NamedTuple):
+    """What a command takes from its surroundings, so the demo can give its own."""
+
+    out: TextIO | None = None
+    now: datetime | None = None
+    state_home: Path | None = None
+    width: int | None = None
 
 
 def _state_home() -> Path:
@@ -163,7 +193,12 @@ def _ask(question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[s
     return "\n".join(lines)
 
 
-def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentParser) -> int:
+def _run(
+    args: argparse.Namespace,
+    words: list[str],
+    parser: argparse.ArgumentParser,
+    given: Setting,
+) -> int:
     command = words[0] if words else "triage"
     if command not in COMMANDS:
         parser.error(f"unknown command or option: {safe(command)}")
@@ -175,6 +210,14 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
         parser.error("--demo takes no command, mailbox or address")
     if args.json and command != "triage":
         parser.error("--json goes with the readout, triage and --demo")
+    if args.watch and (words or args.demo or args.json):
+        parser.error("--watch goes with the readout alone")
+    if args.with_manager and (not args.demo or args.json):
+        parser.error("--with-manager goes with --demo, and not with --json")
+    if args.no_split and command != "manager":
+        parser.error("--no-split goes with manager")
+    if args.state_dir and (args.demo or command == "eval"):
+        parser.error("--state-dir goes with a mailbox")
     _check_options(args, words[0] if words else "", parser)
 
     if command == "eval":
@@ -189,6 +232,8 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
     elif command == "show":
         action = ("show", letter)
 
+    if args.with_manager:
+        return play(Console(file=given.out, width=given.width, markup=False, highlight=False))
     if args.demo:
         snapshot = demo_snapshot()
     else:
@@ -202,12 +247,29 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
         except ValueError as error:
             parser.error(f"not a usable --me address: {safe(str(error))}")
         root = Path(mailbox).expanduser().absolute()
-        home, now = _state_home(), datetime.now().astimezone()
+        home = given.state_home or _state_home()
+        if args.state_dir:
+            home = Path(args.state_dir).expanduser().absolute()
+        if command == "manager":
+            return launch(root, sorted(own), home, env=os.environ, split=not args.no_split)
+        now = given.now or datetime.now().astimezone()
         judge = _model_backend(args, root)
 
-        def look(**more: Any) -> Snapshot:
+        def look(at: datetime = now, **more: Any) -> Snapshot:
             rules = RulesBackend()
-            return build_snapshot(root, state_home=home, own=own, backend=rules, now=now, **more)
+            return build_snapshot(root, state_home=home, own=own, backend=rules, now=at, **more)
+
+        if args.watch:
+            screen = Console(markup=False, highlight=False, emoji=False)
+            if not screen.is_terminal:
+                return _error("--watch needs an interactive terminal", 2)
+            if not root.is_dir():
+                return _error("that mailbox is not a folder", 1)
+            return run_watch(
+                screen,
+                lambda: Shown(look(datetime.now().astimezone())),
+                changed=partial(signature, root),
+            )
 
         try:
             if command == "triage" and judge is not None:
@@ -222,7 +284,7 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
             return _error(f"no conversation {letter}", 2)
         if command == "ask":
             assert judge is not None
-            print(_ask(words[1], snapshot, judge, own))
+            print(_ask(words[1], snapshot, judge, own), file=given.out)
             return 0
         if command == "draft":
             assert judge is not None
@@ -236,13 +298,13 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
             if out is not None:
                 write_new(out, root, text)
                 text = f"draft written to {safe(str(out))}\n"
-            print(text, end="")
+            print(text, end="", file=given.out)
             look(drafted=1)
             return 0
 
-    console = Console(markup=False, highlight=False, emoji=False)
+    console = Console(file=given.out, width=given.width, markup=False, highlight=False, emoji=False)
     if args.json:
-        print(json.dumps(snapshot_to_dict(snapshot)))
+        print(json.dumps(snapshot_to_dict(snapshot)), file=given.out)
     elif command == "explain":
         entry = _find(snapshot, letter)
         if entry is None:
@@ -256,7 +318,7 @@ def _run(args: argparse.Namespace, words: list[str], parser: argparse.ArgumentPa
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, given: Setting | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         # A Windows pipe may use a code page that lacks the readout's own symbols.
         if isinstance(stream, TextIOWrapper):
@@ -264,7 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     try:
         args, words = parser.parse_known_args(argv)
-        return _run(args, words, parser)
+        return _run(args, words, parser, given or Setting())
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 0
     except Exception as error:  # the boundary: report any failure without a traceback of mail

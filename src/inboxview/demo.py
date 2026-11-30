@@ -1,15 +1,39 @@
-"""The packaged synthetic mailbox, run through the ordinary path at a fixed time."""
+"""The packaged synthetic mailbox, run through the ordinary path at a fixed time.
+
+``--demo`` is a still of it. ``--demo --with-manager`` plays a short story beside it: the Claude Code
+session on the left is a script and is marked as one, and everything else is real. Each inboxview
+command in it is run as it is written, over the packaged mail; the readout is the ordinary readout
+of the state those commands leave; and a reply may quote only words that a command printed.
+
+The session's drawing is adapted from agentview's manager_pane.py, and the world from its demo
+(MIT, Copyright (c) 2026 Bryson Schenck).
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import io
+import re
+import shlex
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import TracebackType
+from typing import Literal, NamedTuple
+
+from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
+from rich.table import Table
+from rich.text import Text
 
 from inboxview.app import build_snapshot
 from inboxview.model import Snapshot
+from inboxview.render import MIN_WIDTH, entry_color, safe
 from inboxview.rules import RulesBackend
+from inboxview.watch import Shown, View, draw_readout, run_watch
 
 DEMO_NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 DEMO_OWN = frozenset({"riley@paperlane.example", "riley.marsh@paperlane.example"})
@@ -37,3 +61,414 @@ def demo_snapshot() -> Snapshot:
             now=DEMO_NOW,
             demo=True,
         )
+
+
+# --------------------------------------------------------------------------- the script
+
+PROMPT_1 = "what does b want?"
+PROMPT_2 = "tell Lucía yes, v3 is approved"
+PROMPT_3 = "I sent it, b is done. what about s?"
+BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Riley"
+EXPLAIN_B, EXPLAIN_S, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bsa")
+DRAFT = f'inboxview draft b --body "{BODY}"'
+DONE = "inboxview done b"
+
+Outputs = dict[str, str]  # what each command printed
+
+
+def quoted(outputs: Outputs, command: str, words: str) -> str:
+    """The words in quotation marks, if this command printed exactly them."""
+    if words not in outputs[command]:
+        raise ValueError(f"{command} did not print {words!r}")
+    return f"“{words}”"
+
+
+def _wants(out: Outputs) -> str:
+    asked = quoted(
+        out,
+        EXPLAIN_B,
+        "I need your sign-off by end of Friday the 16th or the slot goes to another job.",
+    )
+    return (
+        "**b, Lucía Ferrer**, needs a decision from you: sign off the seed packet notebooks.\n\n"
+        f"{asked}\n\n"
+        "That was the rules' call, and the mail bears it out. Shall I draft a reply?"
+    )
+
+
+def _drafted(out: Outputs) -> str:
+    whole = "\n".join(f"`{line or ' '}`" for line in out[DRAFT].rstrip().splitlines())
+    return (
+        f"The draft for **b, Lucía Ferrer**, in full:\n\n{whole}\n\n"
+        "It was not sent: inboxview cannot send mail."
+    )
+
+
+def _suspicious(out: Outputs) -> str:
+    quoted(out, DONE, "b is in CLEARED")
+    quoted(out, EXPLAIN_S, "Greta Holm <greta@tallow-mill.example>")
+    quoted(out, EXPLAIN_A, "Greta Holm <greta@tallowmill.example>")
+    asked = quoted(out, EXPLAIN_S, "open and future Tallow Mill invoices into the new account")
+    return (
+        "**b, Lucía Ferrer**, is in CLEARED.\n\n"
+        f"**s, Greta Holm, looks suspicious.** It asks you to put {asked}, from "
+        "`greta@tallow-mill.example`. In **a, Greta Holm** writes from `greta@tallowmill.example`.\n\n"
+        "The rules did not flag it: they compare senders with your own domains only. I will not "
+        "draft a reply. Ask Greta on a number you already have."
+    )
+
+
+class Step(NamedTuple):
+    at: float
+    does: Literal["send", "ask", "start", "run", "reply"]
+    text: str = ""
+    reply: Callable[[Outputs], str] | None = None
+
+
+# Claude Code asks the owner before draft and done, as `inboxview manager` starts it; not explain.
+STEPS = (
+    Step(1.2, "send", PROMPT_1),
+    Step(1.7, "start", EXPLAIN_B),
+    Step(2.3, "run", EXPLAIN_B),
+    Step(3.1, "reply", reply=_wants),
+    Step(6.9, "send", PROMPT_2),
+    Step(7.4, "ask", DRAFT),
+    Step(8.4, "run", DRAFT),
+    Step(8.9, "reply", reply=_drafted),
+    Step(12.2, "send", PROMPT_3),
+    Step(12.6, "ask", DONE),
+    Step(13.3, "run", DONE),
+    Step(13.6, "start", EXPLAIN_S),
+    Step(14.0, "run", EXPLAIN_S),
+    Step(14.2, "start", EXPLAIN_A),
+    Step(14.6, "run", EXPLAIN_A),
+    Step(15.1, "reply", reply=_suspicious),
+)
+# The owner types each prompt into the input box: (start, text, seconds).
+TYPING = ((0.5, PROMPT_1, 0.6), (6.1, PROMPT_2, 0.7), (11.3, PROMPT_3, 0.8))
+LOOP_SECONDS = 18.5
+# The screen is still this long before the script's clock starts, and typing begins at 0.5 s.
+START_HOLD = 1.5
+SNAPSHOT_TIME = 15.1
+
+
+@dataclass(frozen=True)
+class Said:
+    """One entry in the session: a prompt, a command or a reply."""
+
+    kind: Literal["prompt", "tool", "reply"]
+    text: str
+    state: Literal["asking", "running", "done"] = "done"  # a command's
+
+
+@dataclass(frozen=True)
+class Session:
+    said: tuple[Said, ...] = ()
+    typed: str = ""
+    working: bool = False
+    elapsed: float = 0.0  # seconds since it started working, for the spinner
+    names: tuple[tuple[str, str], ...] = ()  # people, in their colours in the readout
+
+
+class DemoWorld:
+    """The packaged mail in a temporary folder, and the script played over it."""
+
+    def __init__(self) -> None:
+        self._temporary: TemporaryDirectory[str] | None = None
+        self.restart()
+
+    def __enter__(self) -> DemoWorld:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._temporary is not None:
+            self._temporary.cleanup()
+            self._temporary = None
+
+    def restart(self) -> None:
+        self.close()
+        self._temporary = TemporaryDirectory(prefix="inboxview-", ignore_cleanup_errors=True)
+        self.home = Path(self._temporary.name).resolve()
+        materialize_dev(self.home / "mail")
+        self.seconds = 0.0
+        self.said: list[Said] = []
+        self.outputs: Outputs = {}
+        self._played = 0
+        self._began = 0.0
+        self._cached: tuple[int, int, Snapshot] | None = None
+        self.snapshot()
+
+    def advance_to(self, seconds: float) -> None:
+        for step in STEPS[self._played :]:
+            if step.at > seconds:
+                break
+            self.seconds = step.at
+            self._play(step)
+            self._played += 1
+        self.seconds = max(seconds, self.seconds)
+
+    def _now(self) -> datetime:
+        return DEMO_NOW + timedelta(seconds=int(self.seconds))
+
+    def _play(self, step: Step) -> None:
+        if step.does == "send":
+            self._began = step.at
+            self.said.append(Said("prompt", step.text))
+        elif step.does == "ask":
+            self.said.append(Said("tool", step.text, "asking"))
+        elif step.does == "start":
+            self.said.append(Said("tool", step.text, "running"))
+        elif step.does == "run":
+            self.outputs[step.text] = self.run(step.text)
+            self.said[-1] = replace(self.said[-1], state="done")
+        elif step.reply is not None:
+            self.said.append(Said("reply", step.reply(self.outputs)))
+
+    def run(self, command: str) -> str:
+        """Run an inboxview command line exactly as it is written, and return what it printed."""
+        from inboxview.cli import Setting, main  # which imports this module
+
+        program, *words = shlex.split(command)
+        assert program == "inboxview"
+        out = io.StringIO()
+        mine = [part for address in sorted(DEMO_OWN) for part in ("--me", address)]
+        given = Setting(out, self._now(), self.home / "state", 500)
+        code = main([*words, "--mailbox", str(self.home / "mail"), *mine], given)
+        if code != 0:
+            raise RuntimeError(f"{command} failed with exit code {code}")
+        return out.getvalue()
+
+    def snapshot(self) -> Snapshot:
+        key = (int(self.seconds), self._played)
+        if self._cached is None or self._cached[:2] != key:
+            found = build_snapshot(
+                self.home / "mail",
+                state_home=self.home / "state",
+                own=DEMO_OWN,
+                backend=RulesBackend(),
+                now=self._now(),
+                demo=True,
+            )
+            self._cached = (*key, found)
+        return self._cached[2]
+
+    def session(self) -> Session:
+        typed = ""
+        for start, text, seconds in TYPING:
+            sent = next(s.at for s in STEPS if s.text == text)
+            if start <= self.seconds < sent:
+                typed = text[: round(len(text) * min((self.seconds - start) / seconds, 1.0))]
+        last = self.said[-1] if self.said else None
+        working = last is not None and last.kind != "reply" and last.state != "asking"
+        colors = {
+            e.conversation.letter: entry_color(e) for e in self.snapshot().entries
+        }  # the people the script names, as the readout colours them
+        names = (("Lucía Ferrer", colors["b"]), ("Greta Holm", colors["s"]))
+        return Session(tuple(self.said), typed, working, self.seconds - self._began, names)
+
+
+# --------------------------------------------------------------------------- the session's pane
+
+NAME = "inboxmanager"
+FOLDER = "~/post"
+VERSION = "v2.1.332"
+SCRIPTED = "scripted demo · the mail is invented · every inboxview result is real"
+ACCENT = "#d97757"  # the spinner
+BAND = "#ffffff on #373737"  # a sent prompt
+TYPED, GREY, THINKING = "#ffffff", "#999999", "#d7af5f"
+CODE = "#b1b9f9"  # `inline code`, and the highlighted answer
+COLOR = "#22d3ee"  # the session's own colour
+GLYPHS = "✢✶✻✽"
+WINDOW, BASE = 1_000_000, 46_000  # context, a demo setting as the model and effort are
+_MARKUP = re.compile(r"\*\*(.+?)\*\*|`([^`]+)`")
+_WRAPPER = Console(file=io.StringIO(), width=500, color_system=None)
+
+
+def _wrap(text: str, width: int, first: str = "", rest: str = "") -> list[Text]:
+    """Plain text in lines that fit, the first and the others indented."""
+    lines = Text(safe(text)).wrap(_WRAPPER, max(width - len(first), 10)) or [Text("")]
+    return [Text(first if i == 0 else rest) + line for i, line in enumerate(lines)]
+
+
+def _reply(text: str, names: tuple[tuple[str, str], ...], width: int) -> list[Text]:
+    """A reply with ``**bold**``, ```code``` and people in their colours."""
+    lines: list[Text] = []
+    for raw in text.split("\n"):
+        styled, last = Text(), 0
+        code: list[tuple[int, int]] = []
+        for match in _MARKUP.finditer(raw):
+            styled.append(raw[last : match.start()])
+            if match[1] is not None:
+                styled.append(match[1], style="bold")
+            else:
+                code.append((len(styled), len(styled) + len(match[2])))
+                styled.append(match[2])
+            last = match.end()
+        styled.append(raw[last:])
+        for name, color in names:
+            styled.highlight_regex(rf"(?<!\w){re.escape(name)}(?!\w)", color)
+        for start, end in code:  # last, so a name inside `code` stays blue
+            styled.stylize(CODE, start, end)
+        for line in styled.wrap(_WRAPPER, max(width - 2, 10)) or [Text("")]:
+            lines.append(Text("  " if lines else "● ") + line)
+    return [*lines, Text("")]
+
+
+def _tools(group: list[Said], width: int) -> list[Text]:
+    """A run of commands: one dim summary once done, the command itself while it runs."""
+    count = f"{len(group)} shell command{'s' if len(group) > 1 else ''}"
+    if group[-1].state == "done":
+        return [Text(f"  Ran {count}", style="dim"), Text("")]
+    if group[-1].state == "asking":
+        return []  # shown above the input box
+    head = Text.assemble(("● ", "dim"), (f"Running {count}…", "bold"))
+    lines = _wrap(f"$ {group[-1].text}", width - 5, "  ⎿  ", "     ")
+    return [head, *[Text(line.plain, style="dim") for line in lines], Text("")]
+
+
+def _permission(command: str, width: int) -> list[Text]:
+    """Claude Code asking the owner whether it may run a command."""
+    return [
+        Text("─" * width, style=CODE),
+        Text(" Bash command", style=f"bold {CODE}"),
+        Text(""),
+        *_wrap(command, width - 4, "   ", "   "),
+        Text(""),
+        Text(" Do you want to proceed?"),
+        Text.assemble((" ❯ ", CODE), ("1. Yes", CODE)),
+        Text("   2. No, and tell Claude what to do differently"),
+        Text(""),
+    ]
+
+
+def _spinner(elapsed: float, width: int) -> Text:
+    seconds = int(max(elapsed, 0))
+    line = Text.assemble(
+        (f"{GLYPHS[seconds % len(GLYPHS)]} Reading…", ACCENT),
+        (f" ({seconds}s · ↓ {seconds * 45} tokens · ", GREY),
+        ("thinking with xhigh effort", THINKING),
+        (")", GREY),
+    )
+    line.truncate(width, overflow="ellipsis")
+    return line
+
+
+def _status(session: Session) -> list[Text]:
+    """The author's own status line, as agentview draws it."""
+    used = BASE + 1_400 * len(session.said)
+    full, part = divmod(used * 80 // WINDOW, 8)
+    bar = ("█" * full + ("▏▎▍▌▋▊▉"[part - 1] if part else "")).ljust(10, "░")
+    rows = [
+        Text(NAME, style=f"bold {COLOR}"),
+        Text(FOLDER, style="#60a5fa"),
+        Text.assemble(
+            ("Opus 5.5", "color(81)"),
+            (" xhigh", "color(245)"),
+            (f"  {bar} {used * 100 // WINDOW}%", "color(114)"),
+            (f"  {(WINDOW - used) // 1000}k left", "color(247)"),
+        ),
+    ]
+    last = next((s.text for s in reversed(session.said) if s.kind == "prompt"), None)
+    if last:
+        rows.append(Text(f"› {last}", style="color(247)"))
+    return [*rows, Text(SCRIPTED, style="yellow")]  # at the bottom, where it never scrolls away
+
+
+def pane_lines(session: Session, width: int, height: int) -> list[Text]:
+    """The session's visible lines, newest at the bottom, exactly ``height`` of them."""
+    body = [
+        Text(""),
+        Text.assemble((" Claude Code ", "bold"), (VERSION, "dim")),
+        Text(" Opus 5.5 with xhigh effort", style="dim"),
+        Text(f" {FOLDER}", style="dim"),
+        Text(""),
+        Text(""),
+    ]
+    group: list[Said] = []
+    for said in [*session.said, None]:
+        if said is not None and said.kind == "tool":
+            group.append(said)
+            continue
+        if group:
+            body += _tools(group, width)
+            group = []
+        if said is None:
+            break
+        if said.kind == "prompt":
+            for line in _wrap(said.text, width - 1, "❯ ", "  "):
+                body.append(Text(line.plain.ljust(width), style=BAND))
+            body.append(Text(""))
+        else:
+            body += _reply(said.text, session.names, width)
+    if session.working:
+        body += [_spinner(session.elapsed, width), Text("")]
+    typed = _wrap(session.typed, width - 1, "❯ ", "  ")
+    for line in typed:
+        line.stylize(TYPED)
+    typed[-1].append(" ", style="reverse")  # the cursor
+    label = f" {NAME} ─"
+    foot = [
+        Text("─" * max(width - len(label), 0) + label, style=COLOR),
+        *typed,
+        Text("─" * width, style=COLOR),
+        *_status(session),
+    ]
+    last = session.said[-1] if session.said else None
+    if last is not None and last.state == "asking":
+        foot = [*_permission(last.text, width), *foot]
+    foot = foot[max(len(foot) - height, 0) :]
+    room = height - len(foot)
+    seen = body[-room:] if room else []
+    return [*seen, *[Text("")] * (room - len(seen)), *foot]
+
+
+def draw_with_manager(shown: Shown, view: View, width: int, height: int) -> RenderableType:
+    """The scripted session and the readout in two equal panes; the readout alone if too narrow."""
+    half = (width - 1) // 2
+    right = width - half - 1
+    if half <= MIN_WIDTH or not isinstance(shown.extra, Session):
+        return draw_readout(shown, view, width, height)
+    left = []
+    for line in pane_lines(shown.extra, half - 1, height):
+        line = line.copy()
+        line.truncate(half - 1, overflow="ellipsis", pad=True)
+        left.append(line)
+    grid = Table.grid(padding=0)
+    for size in (half, 1, right):
+        grid.add_column(width=size, no_wrap=True)
+    grid.add_row(
+        Group(*left),
+        Text("\n".join("│" * height), style="dim"),
+        Padding(draw_readout(shown, view, right - 1, height), (0, 0, 0, 1)),
+    )
+    return grid
+
+
+def play(console: Console) -> int:
+    """``--demo --with-manager``: in a loop on a terminal, as one still frame anywhere else."""
+    with DemoWorld() as world:
+        if not console.is_terminal:
+            world.advance_to(SNAPSHOT_TIME)
+            shown = Shown(world.snapshot(), world.session())
+            console.print(draw_with_manager(shown, View(hint=" "), console.width, 42))
+            return 0
+        started = time.monotonic()
+
+        def look() -> Shown:
+            nonlocal started
+            elapsed = time.monotonic() - started
+            if elapsed >= START_HOLD + LOOP_SECONDS:
+                world.restart()
+                started, elapsed = time.monotonic(), 0.0
+            world.advance_to(max(elapsed - START_HOLD, 0.0))
+            return Shown(world.snapshot(), world.session())
+
+        return run_watch(console, look, interval=0.1, draw=draw_with_manager)

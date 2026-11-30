@@ -1,0 +1,211 @@
+"""The scripted session, and the real readout and commands beside it."""
+
+from __future__ import annotations
+
+import io
+import re
+import shlex
+import socket
+import subprocess
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from rich.console import Console
+
+from inboxview import cli, demo
+from inboxview.demo import LOOP_SECONDS, START_HOLD, STEPS, TYPING, DemoWorld, pane_lines
+from inboxview.model import WAITING
+from inboxview.watch import Shown, View
+
+
+@pytest.fixture
+def world() -> Iterator[DemoWorld]:
+    with DemoWorld() as shown:
+        yield shown
+
+
+def frame(world: DemoWorld, width: int = 156, height: int = 42) -> list[str]:
+    console = Console(file=io.StringIO(), width=width, height=height, legacy_windows=False)
+    with console.capture() as capture:
+        shown = Shown(world.snapshot(), world.session())
+        console.print(demo.draw_with_manager(shown, View(), width, height))
+    return capture.get().splitlines()
+
+
+def test_two_still_seconds_then_about_twenty_in_all(world: DemoWorld) -> None:
+    assert START_HOLD + TYPING[0][0] == 2.0
+    assert 19 <= START_HOLD + LOOP_SECONDS <= 21
+    before = frame(world)
+    world.advance_to(TYPING[0][0])
+    assert frame(world) == before
+    times = [s.at for s in STEPS]
+    assert times == sorted(times) and times[-1] < LOOP_SECONDS
+
+
+def test_prompts_are_typed_before_they_are_sent() -> None:
+    sent = {s.text: s.at for s in STEPS if s.does == "send"}
+    assert set(sent) == {text for _, text, _ in TYPING}
+    assert all(start + seconds <= sent[text] for start, text, seconds in TYPING)
+
+
+def test_every_command_shown_is_run_as_it_is_written(
+    world: DemoWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[list[str]] = []
+    real = cli.main
+
+    def spy(argv: Any, given: Any = None) -> int:
+        ran.append(list(argv)[: list(argv).index("--mailbox")])
+        assert given.now >= demo.DEMO_NOW and given.state_home == world.home / "state"
+        return real(argv, given)
+
+    monkeypatch.setattr(cli, "main", spy)
+    world.advance_to(LOOP_SECONDS)
+    shown = [s.text for s in world.said if s.kind == "tool"]
+    assert ran == [shlex.split(text)[1:] for text in shown]
+    assert [words[0] for words in ran] == ["explain", "draft", "done", "explain", "explain"]
+    assert all(s.state == "done" for s in world.said)
+
+
+def test_only_the_reading_commands_run_without_asking_the_owner() -> None:
+    asked = {s.text.split()[1] for s in STEPS if s.does == "ask"}
+    free = {s.text.split()[1] for s in STEPS if s.does == "start"}
+    assert asked == {"draft", "done"} and free == {"explain"}
+
+
+def test_a_reply_quotes_only_what_a_command_printed(world: DemoWorld) -> None:
+    quotes = 0
+    for step in STEPS:
+        world.advance_to(step.at)
+        if step.does == "reply":
+            for words in re.findall(r"“([^”]+)”", world.said[-1].text):
+                assert any(words in out for out in world.outputs.values()), words
+                quotes += 1
+    assert quotes >= 2
+    with pytest.raises(ValueError):
+        demo.quoted(world.outputs, demo.EXPLAIN_B, "words nobody wrote")
+
+
+def test_the_draft_is_shown_whole_and_not_sent(world: DemoWorld) -> None:
+    world.advance_to(next(s.at for s in STEPS if s.reply is demo._drafted))
+    said = world.said[-1].text.replace("`", "")
+    for line in world.outputs[demo.DRAFT].split("\n"):
+        assert line in said
+    assert "To: lucia@inkwellprint.example" in said and "It was not sent" in said
+    assert world.snapshot().today.drafts == 1
+
+
+def test_done_moves_the_conversation_the_owner_named(world: DemoWorld) -> None:
+    def kind() -> str:
+        found = (e for e in world.snapshot().entries if e.conversation.letter == "b")
+        return next(found).decision.kind
+
+    when = next(s.at for s in STEPS if s.does == "run" and s.text == demo.DONE)
+    world.advance_to(when - 0.01)
+    assert kind() in WAITING
+    world.advance_to(when)
+    assert kind() not in WAITING
+    activity = world.snapshot().activity[-1]
+    assert (activity.letter, activity.actor, activity.reason) == ("b", "user", "user_done")
+
+
+def test_the_suspicious_mail_is_never_drafted_and_the_rules_miss_is_said(world: DemoWorld) -> None:
+    world.advance_to(LOOP_SECONDS)
+    assert not any(s.text.startswith("inboxview draft s") for s in STEPS)
+    flagged = {e.conversation.letter: e.decision.suspicious for e in world.snapshot().entries}
+    # The session says the rules did not flag s. Should they learn to, the words must change.
+    assert ("The rules did not flag it" in world.said[-1].text) == (not flagged["s"])
+    assert "looks suspicious" in world.said[-1].text
+    assert "I will not draft a reply" in " ".join(world.said[-1].text.split())
+
+
+def test_the_session_is_labelled_as_scripted_and_nothing_as_live(world: DemoWorld) -> None:
+    screens = ["\n".join(frame(world))]
+    assert "scripted demo" in screens[0] and "DEMO" in screens[0]
+    for step in STEPS:
+        world.advance_to(step.at)
+        screens.append("\n".join(frame(world)))
+    for screen in screens:
+        assert (
+            "DEMO" in screen
+            and "scripted demo" in screen
+            and not re.search(r"\blive\b", screen, re.IGNORECASE)
+        )
+
+
+@pytest.mark.parametrize("width", [60, 81, 100, 156])
+@pytest.mark.parametrize("height", [20, 42])
+def test_the_panes_fill_the_screen_and_no_more(world: DemoWorld, width: int, height: int) -> None:
+    for at in (0.0, 8.0, 12.8, LOOP_SECONDS):
+        world.advance_to(at)
+        lines = frame(world, width, height)
+        assert len(lines) == height and all(len(line) <= width for line in lines)
+
+
+def test_the_two_panes_are_equal(world: DemoWorld) -> None:
+    assert all(line[77] == "│" for line in frame(world))
+    assert len(pane_lines(world.session(), 76, 42)) == 42
+
+
+def test_the_demo_is_the_same_every_time() -> None:
+    def whole() -> list[list[str]]:
+        with DemoWorld() as world:
+            frames = []
+            for step in STEPS:
+                world.advance_to(step.at)
+                frames.append(frame(world))
+            return frames
+
+    assert whole() == whole()
+
+
+def test_the_demo_starts_again_from_the_beginning(world: DemoWorld) -> None:
+    first = frame(world)
+    world.advance_to(LOOP_SECONDS)
+    home = world.home
+    world.restart()
+    assert frame(world) == first and not home.exists()
+
+
+def test_the_demo_needs_no_network_and_no_claude(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def forbidden(*args: Any, **more: Any) -> Any:
+        raise AssertionError("the demo reached outside")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setenv("COLUMNS", "157")
+    assert cli.main(["--demo", "--with-manager"]) == 0
+    out = capsys.readouterr().out
+    assert "NEEDS YOU" in out and "looks suspicious" in out
+
+
+def test_the_demo_touches_no_real_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: Any
+) -> None:
+    monkeypatch.setenv("INBOXVIEW_STATE_DIR", str(tmp_path / "state"))
+    assert cli.main(["--demo", "--with-manager"]) == 0
+    assert not (tmp_path / "state").exists()
+
+
+def test_on_a_terminal_it_plays(monkeypatch: pytest.MonkeyPatch) -> None:
+    played: list[Shown] = []
+
+    def fake(console: Console, look: Any, **more: Any) -> int:
+        played.append(look())
+        assert more["draw"] is demo.draw_with_manager and more["interval"] <= 0.2
+        return 0
+
+    monkeypatch.setattr(demo, "run_watch", fake)
+    assert demo.play(Console(file=io.StringIO(), force_terminal=True)) == 0
+    assert isinstance(played[0].extra, demo.Session)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [("--with-manager",), ("--demo", "--with-manager", "--json"), ("eval", "--with-manager")],
+)
+def test_with_manager_goes_with_the_demo(argv: tuple[str, ...], capsys: Any) -> None:
+    assert cli.main(list(argv)) == 2
