@@ -170,7 +170,7 @@ def test_a_call_on_one_part_never_clears_a_question_in_another(box: Box) -> None
     assert decided(result)[:2] == ("reply", "rules") and len(result[3]) == 1
 
 
-# The user's own call
+# done and show
 
 
 def test_done_and_show_move_it_and_keep_the_judgement(box: Box) -> None:

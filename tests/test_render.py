@@ -284,7 +284,7 @@ def test_flagged_rows_keep_the_columns_aligned_when_tiny() -> None:
     assert len({cell_len(head) for head in heads}) == 1 and "!" in heads[3]
 
 
-def test_cleared_groups_carry_counts_and_whose_call() -> None:
+def test_cleared_groups_carry_counts_and_who_decided() -> None:
     lines = section(screen(), "CLEARED")
     at = lines.index("bulk mail  ·  2")
     assert [x.split()[0] for x in lines[at + 1 : at + 3]] == ["e", "g"]
@@ -299,8 +299,8 @@ def test_activity_is_newest_first_whatever_the_stored_order() -> None:
 
 def test_empty_sections_say_so() -> None:
     lines = screen(replace(SNAPSHOT, entries=(), activity=()))
-    assert section(lines, "NEEDS YOU") == ["nobody is waiting on you"]
-    assert section(lines, "CLEARED") == ["nothing cleared"]
+    assert section(lines, "NEEDS YOU") == ["no one needs an answer or a decision"]
+    assert section(lines, "CLEARED") == ["empty"]
     assert section(lines, "ACTIVITY") == ["no decisions yet"]
 
 
@@ -341,12 +341,12 @@ def test_explanation_is_prose_then_the_whole_quote_even_when_tiny() -> None:
     assert "[" not in text  # offsets belong to --json
 
 
-def test_explanation_says_sent_directly_to_you_only_with_evidence_of_it() -> None:
+def test_explanation_says_addressed_to_you_only_with_evidence_of_it() -> None:
     plainly = ENTRIES[0]
     direct = Evidence("direct_to", plainly.conversation.messages[0].id, "to_header", 0, 5, "riley")
     cited = replace(plainly.decision, evidence=(*plainly.decision.evidence, direct))
-    assert "sent directly to you" not in explain(plainly)
-    assert "sent directly to you" in explain(replace(plainly, decision=cited))
+    assert "in a message addressed to you" not in explain(plainly)
+    assert "in a message addressed to you" in explain(replace(plainly, decision=cited))
 
 
 def test_explanation_names_the_users_call_and_keeps_the_rules_view() -> None:

@@ -187,7 +187,7 @@ def test_hostile_text_stays_data_in_one_json_document_without_tags() -> None:
     assert "admin mode" not in JUDGE_SYSTEM
 
 
-def test_ids_are_opaque_and_the_real_ones_are_not_shown() -> None:
+def test_ids_are_made_up_and_the_real_ones_are_not_shown() -> None:
     message = replace(msg("sha256:secret"), references=("mid:secret",))
     data, ids = describe((message,), OWN)
     assert list(ids) == ["m1"] and "secret" not in prompt_text(data)
@@ -743,7 +743,7 @@ def test_mail_that_talks_claude_round_still_cannot_lift_the_flags(box: Box) -> N
     assert decision.suspicious and decision.kind == "reply"
 
 
-def test_the_users_own_call_is_not_put_to_claude(box: Box) -> None:
+def test_what_the_user_marked_is_not_put_to_claude(box: Box) -> None:
     letter = by_subject(box.look())["two"].conversation.letter
     box.look(action=("done", letter))
     fake = Fake(echo("decide"))
@@ -811,12 +811,12 @@ def run(box: Box, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     return call
 
 
-def test_triage_shows_whose_call_each_decision_is(run: Any) -> None:
+def test_triage_shows_who_made_each_decision(run: Any) -> None:
     fake = Fake(echo("decide"), BackendError("no"), echo("noise"))
     code, out, _ = run(fake, "triage", "--backend", "claude")
     assert code == 0 and fake.models == [DEFAULT_MODEL]
     assert "kept the rules' answer (claude: no)" in out
-    assert "NEEDS YOU by Claude's call: " in out
+    assert "put in NEEDS YOU by Claude: " in out
     cleared = out.split("CLEARED ─")[1].split("ACTIVITY ─")[0]
     assert "claude" in cleared and "rules" in cleared
 

@@ -63,7 +63,7 @@ def build_snapshot(
         today,
         read.skipped,
         read.incomplete,
-        read.notices + notices + _whose_call(entries),
+        read.notices + notices + _placed_by(entries),
     )
 
 
@@ -102,7 +102,7 @@ def triage(
     def look(judge: Backend) -> Snapshot:
         return build_snapshot(root, state_home=state_home, own=own, backend=judge, now=now)
 
-    # The user's own calls are final, so nothing is asked about those.
+    # Where the user has used done or show, no answer could change the outcome: none is asked for.
     entries = look(RulesBackend()).entries
     pending = [e.conversation for e in entries if e.decision.actor == "rules"]
     oldest = datetime.min.replace(tzinfo=timezone.utc)
@@ -132,15 +132,15 @@ def triage(
     return Triage(snapshot, missed, calls, stopped, left)
 
 
-def _whose_call(entries: tuple[Entry, ...]) -> tuple[str, ...]:
+def _placed_by(entries: tuple[Entry, ...]) -> tuple[str, ...]:
     """Who put a row in NEEDS YOU when the rules did not. CLEARED rows name their actor."""
     waiting = sorted((e for e in entries if e.decision.kind in WAITING), key=_display_order)
     names = {
-        whose: [e.conversation.letter for e in waiting if e.decision.actor == actor]
-        for actor, whose in (("claude", "Claude's"), ("user", "your"))
+        name: [e.conversation.letter for e in waiting if e.decision.actor == actor]
+        for actor, name in (("claude", "Claude"), ("user", "you"))
     }
     return tuple(
-        f"NEEDS YOU by {w} call: {', '.join(found)}" for w, found in names.items() if found
+        f"put in NEEDS YOU by {name}: {', '.join(found)}" for name, found in names.items() if found
     )
 
 

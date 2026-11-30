@@ -1,4 +1,4 @@
-"""Letters, user calls and cached judgements, in one locked file outside the mailbox."""
+"""Letters, done and show marks and cached judgements, in a locked file outside the mailbox."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ class StateError(OSError):
 
 
 class UnreadableError(StateError, ValueError):
-    """Not every message of the conversation could be read, so the user's call was refused."""
+    """Not every message of the conversation could be read, so done or show was refused."""
 
 
 class UnknownLetterError(LookupError):
@@ -269,7 +269,7 @@ def _merge(first: _Thread, rest: list[_Thread], notices: list[str]) -> None:
     if calls and len({d is not None and d.kind in WAITING for d in decisions}) > 1:
         first.override = None
         letters = ", ".join(t.letter for t in rest)
-        notices.append(f"{letters} joined {first.letter}; your call was dropped")
+        notices.append(f"{letters} joined {first.letter}; your done or show no longer applies")
     for other in rest:
         first.aliases += [other.letter, *other.aliases]
         first.seen += other.seen
@@ -303,7 +303,8 @@ def _refresh(
             rules = RulesBackend()
             return _refresh(state, thread, conversation, previous, own, rules, at, notices)
         except Exception as error:
-            # Fail open on anything. Cached as a rules judgement, so the backend is tried next time.
+            # Whatever went wrong, the conversation keeps what the rules decided. It is cached under
+            # the rules' key, which makes the next triage ask the backend again.
             what = str(error) if isinstance(error, BackendError) else type(error).__name__
             notices.append(f"{thread.letter}: kept the rules' answer ({backend.name}: {what})")
             key = _policy_key(own, "rules")
@@ -401,17 +402,17 @@ def _lock(path: Path) -> Iterator[None]:
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         deadline = time.monotonic() + LOCK_TIMEOUT
-        while not _try_lock(descriptor):
+        while not _claim(descriptor):
             if time.monotonic() >= deadline:
                 raise StateError("another inboxview is using this mailbox; try again")
             time.sleep(0.05)
         yield
     finally:
-        # Closing the descriptor releases the lock, as does the death of this process.
+        # The lock belongs to the open file. If we crash before this, the system closes the file.
         os.close(descriptor)
 
 
-def _try_lock(descriptor: int) -> bool:
+def _claim(descriptor: int) -> bool:
     try:
         if sys.platform == "win32":
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
@@ -451,7 +452,7 @@ def _write(path: Path, data: bytes) -> None:
 def _broken(path: Path, why: object) -> StateError:
     return StateError(
         f"cannot use the state file {path} ({why}). To recover, move it to a backup and run "
-        "again; letters will be given out afresh and your done/show calls forgotten."
+        "again; letters will be given out afresh and done and show forgotten."
     )
 
 

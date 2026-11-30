@@ -235,7 +235,7 @@ class _Renderer:
             else:
                 lines += [_clip(first, self.width), _clip(Text("  ") + title, self.width)]
             lines += self._said(entry, request)
-        return lines or [Text("nobody is waiting on you", style=DIM)]
+        return lines or [Text("no one needs an answer or a decision", style=DIM)]
 
     def _said(self, entry: Entry, request: Evidence | None) -> list[Text]:
         wanted = safe(request.quote) if request else ""
@@ -260,7 +260,7 @@ class _Renderer:
                 if rest:
                     heading.append("  ·  " + " ".join(rest), style=DIM)
             lines += [_clip(heading, self.width), *(self._cleared_row(e) for e in rows)]
-        return lines or [Text("nothing cleared", style=DIM)]
+        return lines or [Text("empty", style=DIM)]
 
     def _cleared_row(self, entry: Entry) -> Text:
         about = _subject_of(entry)
@@ -453,7 +453,7 @@ class _Layout(_Renderer):
             lines.append(_clip(heading, self.width))
             for entry in own:
                 lines += self._mark(entry, [self._cleared_row(entry)])
-        return lines or [Text("nothing cleared", style=DIM)]
+        return lines or [Text("empty", style=DIM)]
 
 
 # --------------------------------------------------------------------------- list
@@ -502,8 +502,8 @@ def _because(entry: Entry, decision: Decision) -> str:
     if decision.actor != "rules":
         return f"{who} {wants} ({_reason(decision.reason)})"
     direct = any(e.rule == "direct_to" for e in decision.evidence)
-    sent = " sent directly to you" if direct else ""
-    return f"{who} {wants}{sent}, and no later reply from you was found"
+    where = " in a message addressed to you" if direct else ""
+    return f"{who} {wants}{where}, and no later reply from you was found"
 
 
 def render_explanation(entry: Entry, *, width: int) -> RenderableType:
@@ -519,7 +519,9 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
         Text.assemble((decision.kind, "bold"), f", because {_because(entry, decision)}."),
     ]
     if decision.actor == "user":
-        lines.append(Text("Your own call, until a new message arrives.", style=DIM))
+        lines.append(
+            Text("You put it here. If more mail comes in it, it is judged afresh.", style=DIM)
+        )
     else:
         by = f"Decided by {_ACTORS[decision.actor]} ({_reason(decision.reason)})."
         lines.append(Text(by, style=DIM))
@@ -528,7 +530,7 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
     if decision.suspicious:
         lines.append(Text("Suspicious: it could be posing as something it is not.", style=WARN))
     if decision.protected:
-        lines.append(Text("Protected: a direct question that Claude alone cannot clear."))
+        lines.append(Text("Protected: it asks you directly, so Claude may not move it to CLEARED."))
     lines += [Text(""), _rule("EVIDENCE", width)]
     for evidence in decision.evidence:
         message = _message(entry, evidence.message_id)

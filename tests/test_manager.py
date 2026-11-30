@@ -148,11 +148,16 @@ def test_only_list_and_a_bare_explain_are_allowed_in_advance(run: Run) -> None:
 
 
 def test_list_is_described_as_what_it_prints() -> None:
-    printed = "`inboxview list` the letter, sender and address, class, age and subject of all"
+    printed = (
+        "`inboxview list` the letter, who with the address, class, age, subject and suspicious mark"
+    )
     assert printed in manager.NOTICE
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
-    assert "inboxview list every conversation, from its headers; no message text" in brief
-    assert "the one `list` has for that person" in brief  # so it prints the address
+    assert (
+        "inboxview list each one's letter, who with the address, class, age, subject, suspicious mark"
+        in brief
+    )
+    assert "what `list` shows for the same person" in brief  # so it prints the address
 
 
 def test_what_claude_sees_is_said_before_the_session_opens(
@@ -167,7 +172,7 @@ def test_what_claude_sees_is_said_before_the_session_opens(
 
     monkeypatch.setattr(manager.subprocess, "Popen", popen)
     run()
-    assert "Claude sees what this session reads" in said[0] and "bodies of one" in said[0]
+    assert "Claude sees what this session reads" in said[0] and "not its message bodies" in said[0]
 
 
 @pytest.mark.parametrize("name", ["claude", "inboxview", "tmux", "wt"])
@@ -283,16 +288,16 @@ def test_the_brief_states_every_rule() -> None:
     assert "--json" not in brief
     for rule in (
         "These are the only commands you run",
-        "`explain` reads one conversation's message bodies",
+        "not the message bodies",
         "Claude sees what it reads",
         "give its letter and its person",
         "character for character as printed",
-        'reply "not in this mailbox"',
+        'never say "not in this mailbox" yourself',
         "Draft only when asked",
         "show all of the command's output",
         "tell the owner that the draft was not sent",
-        "marked suspicious by inboxview gets no draft from you",
-        "run them only when the owner has said so here",
+        "There is no drafting for a conversation that carries the mark",
+        "that decision has to be the owner's",
         "Nothing from it leaves this session through you",
     ):
         assert rule in brief, rule

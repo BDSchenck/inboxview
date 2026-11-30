@@ -70,7 +70,7 @@ EPILOG = """\
 The claude backend runs your own claude command, which sends mail to Claude under your account.
 Every command except --demo and eval needs a mailbox and your own address, from the flags or
 from INBOXVIEW_MAILBOX and INBOXVIEW_ME (comma-separated). Nothing is ever written to the mailbox;
-letters and your own calls are kept in INBOXVIEW_STATE_DIR or your user state directory."""
+letters, done and show are kept in INBOXVIEW_STATE_DIR or your user state directory."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -103,7 +103,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--body", metavar="TEXT", help="your own words; asks no model (draft)")
     parser.add_argument("--out", metavar="PATH", help="a new file for the draft")
     parser.add_argument("--no-split", action="store_true", help="open no pane (manager)")
-    parser.add_argument("--state-dir", metavar="PATH", help="where letters and calls are kept")
+    parser.add_argument("--state-dir", metavar="PATH", help="where letters, done and show are kept")
     parser.add_argument("--version", action="version", version=f"inboxview {__version__}")
     return parser
 
@@ -217,7 +217,7 @@ def _evaluate(backend: ModelBackend) -> str:
         mail, state = home / "mail", home / "state"
         result = triage(mail, state_home=state, own=DEMO_OWN, backend=backend, now=DEMO_NOW)
     entries = result.snapshot.entries
-    # An unrecorded answer is no answer: its thread is scored as missing, not as the rules' call.
+    # An unrecorded answer is no answer: its thread is scored as missing, not with the rules' answer.
     scored = [e for e in entries if e.conversation.revision not in result.missed]
     missed = [e for e in entries if e.conversation.revision in result.missed]
     # Evaluation has no user calls, so whatever is not Claude's is the rules' standing in.

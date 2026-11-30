@@ -4,8 +4,8 @@ Adapted and simplified from agentview's manager.py (MIT, Copyright (c) 2026 Brys
 
 The session gets an empty folder of its own, no settings, hooks, MCP servers or memory of the owner's
 or of any project, and a mailbox that INBOXVIEW_LOCKED keeps its commands from exchanging for
-another: with it set, cli.py is to refuse every option that would change the mailbox. It reads mail
-that other people wrote, so only ``inboxview list`` and ``inboxview explain LETTER`` are allowed in
+another: with it set, cli.py is to refuse every option that would change the mailbox. The mail it
+reads is untrusted, so only ``inboxview list`` and ``inboxview explain LETTER`` are allowed in
 advance. Those are exact commands: a rule ending in a wildcard would also admit any option added
 after it. Claude Code decides the rest. It runs a few read-only shell commands without asking
 whatever is set here, and settings managed by an organisation still apply. Every process starts
@@ -51,9 +51,11 @@ ISOLATED = {
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
 }
 NOTICE = (
-    "Claude sees what this session reads: `inboxview explain` gives it the message bodies of one "
-    "conversation, and `inboxview list` the letter, sender and address, class, age and subject of "
-    "all of them."
+    "Claude sees what this session reads: `inboxview explain` gives it the sender, subject and "
+    "quoted evidence of one conversation, not its message bodies, and `inboxview list` the letter, "
+    "who with the address, class, age, subject and suspicious mark of all of them. `inboxview ask` "
+    "gives it claims with the quotes behind them, or says that the answer is not in the mailbox or "
+    "that the mailbox was not fully covered."
 )
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')

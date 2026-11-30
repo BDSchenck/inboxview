@@ -476,7 +476,7 @@ def _resembles(domain: str, own_domain: str) -> bool:
 
 
 def _one_slip(a: str, b: str) -> bool:
-    if _skeleton(a) == _skeleton(b):
+    if _plain_look(a) == _plain_look(b):
         return True
     while a and b and a[0] == b[0]:
         a, b = a[1:], b[1:]
@@ -485,7 +485,7 @@ def _one_slip(a: str, b: str) -> bool:
     return max(len(a), len(b)) <= 1 or (len(a) == 2 and a == b[::-1])
 
 
-def _skeleton(label: str) -> str:
+def _plain_look(label: str) -> str:
     for looks, like in LOOKALIKES:
         label = label.replace(looks, like)
     return label

@@ -22,7 +22,7 @@ command needs Claude or a mailbox of yours.
 ```
 inboxview --mailbox PATH --me you@example.org     the readout, by the rules
 inboxview triage [--backend rules|claude|replay]  the same, judging what is new
-inboxview list [--json]                           letter, who, class, age and subject of each
+inboxview list [--json]                           every conversation, one line each
 inboxview explain c                               why conversation c is where it is
 inboxview done c                                  put c in CLEARED
 inboxview show c                                  put c in NEEDS YOU
@@ -54,8 +54,9 @@ sets it for its session, so that the session keeps to one mailbox.
   `ask` the six that best match your words, or none if no word matches.
 - `manager` opens Claude Code in this terminal, under your own account. Whatever a command prints in
   that session goes to Anthropic, and so does what you type there. Two commands are allowed in
-  advance: `inboxview list`, the names, addresses and subjects of every conversation, and
-  `inboxview explain LETTER`, the sender, subject and quoted evidence of one. Claude Code asks you
+  advance: `inboxview list`, the letter, who with the address, class, age, subject and suspicious
+  mark of every conversation, and `inboxview explain LETTER`, the sender, subject and quoted evidence
+  of one, not its message bodies. Claude Code asks you
   before the others, except some read-only shell commands that it runs without asking. `ask` there
   sends mail a second time, to the Claude that answers it.
 - Those calls and that session get none of the API keys, other providers, gateways or telemetry
@@ -70,7 +71,7 @@ inboxview does not delete that transcript. What Anthropic keeps is between you a
 
 ## What inboxview keeps
 
-Letters, your own calls and short quotes from your mail, in your user state directory or in
+Letters, what you marked with `done` or `show`, and short quotes from your mail, in your user state directory or in
 `INBOXVIEW_STATE_DIR`. `--recordings` and `draft --out` write only the file you name.
 
 inboxview opens no connection of its own. It needs no API key and keeps any you have set from that
@@ -79,15 +80,16 @@ command, which it finds on `PATH` but never in the current directory.
 ## With Claude
 
 - `triage --backend claude` asks about each conversation that only the rules have judged, newest
-  first; `--limit N` asks about at most N. Claude may move a conversation, but may not clear a
-  direct, unanswered question or lift a `suspicious` mark. If Claude is missing, slow, over its
-  limit or quotes words that are not there, the rules' answer stands and the screen says so.
+  first; `--limit N` asks about at most N. Claude may move a conversation between the sections, with
+  two exceptions: a question put to you directly that you have not answered stays in NEEDS YOU, and a
+  `suspicious` mark stays on. Each conversation that Claude cannot judge, because it is missing, slow
+  or over its limit or quotes words that are not there, is shown as the rules judged it, with a notice.
 - `ask` prints only claims whose quote is verbatim in a message, or one of
   two refusals. `not in this mailbox` means everything readable was searched. `could not be
   established from the messages examined` means something was left out or unread, and lists it.
   Both are about words: mail that shares none with the question is not shown to Claude.
-- `draft` takes its recipients from the message headers, refuses a `suspicious` conversation and
-  only ever writes text. `--body` uses your own words, and `--out` never replaces a file.
+- `draft` addresses its reply from the headers of the message it answers, stops at a conversation
+  marked `suspicious`, and produces text and nothing else. `--body` uses your own words, and `--out` never replaces a file.
 - `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail
   included, and `--backend replay --recordings PATH` answers from it. A question that was not
   recorded is an error, never a guess.
@@ -96,14 +98,14 @@ command, which it finds on `PATH` but never in the current directory.
 
 - **NEEDS YOU**: a person is waiting for an answer (`reply`) or a decision (`decide`). The yellow
   `?` line quotes the request; the dim `›` line is the newest message.
-- **CLEARED**: everything else, grouped by reason, with whose call it was. Nothing is deleted.
+- **CLEARED**: everything else, grouped by reason, each row naming who decided. Nothing is deleted.
 - **ACTIVITY** and **TODAY**: the latest decisions, and counts for the day.
 
-Each conversation keeps its letter. `done` and `show` are your own call and stand until a new
-message arrives in that conversation. Mail that could be posing as something it is not is marked
+Each conversation keeps its letter. What you mark with `done` or `show` stays where you put it; the
+next message in that conversation has it judged again. Mail that could be posing as something it is not is marked
 `suspicious` (`!` in the narrowest layout) and always listed on its own row.
 
-The layout changes at 100 and 60 columns and needs at least 40. Letters and your calls are kept in
+The layout changes at 100 and 60 columns and needs at least 40. Letters, `done` and `show` are kept in
 your user state directory, or in `INBOXVIEW_STATE_DIR`, with short quotes from your mail.
 
 ## How good is it?

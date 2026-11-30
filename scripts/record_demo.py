@@ -53,7 +53,7 @@ TAGS = {"svg", "title", "style", "defs", "clipPath", "rect", "g", "circle", "tex
 # What must appear on screen, in this order.
 STORY = (
     "scripted demo",
-    "what does b want?",
+    "catch me up on b",
     "inboxview explain b",
     "needs a decision from you",
     "Do you want to proceed?",

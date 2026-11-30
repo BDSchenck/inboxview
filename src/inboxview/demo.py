@@ -85,7 +85,7 @@ def _judged(materialize: Callable[[Path], None]) -> Snapshot:
 
 # --------------------------------------------------------------------------- the script
 
-PROMPT_1 = "what does b want?"
+PROMPT_1 = "catch me up on b"
 PROMPT_2 = "tell Lucía yes, v3 is approved"
 PROMPT_3 = "I sent it, b is done. what about p?"
 BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Riley"
@@ -112,7 +112,7 @@ def _wants(out: Outputs) -> str:
     return (
         "**b, Lucía Ferrer**, needs a decision from you: sign off the seed packet notebooks.\n\n"
         f"{asked}\n\n"
-        "That was the rules' call, and the mail bears it out. Shall I draft a reply?"
+        "The rules decided that, and the mail bears it out. Shall I draft a reply?"
     )
 
 

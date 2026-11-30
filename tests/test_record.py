@@ -68,7 +68,7 @@ def test_the_loop_opens_with_two_still_seconds_and_lasts_about_twenty() -> None:
         ("</svg>", '<image href="https://elsewhere.example/x"/></svg>', "external or active"),
         ("</svg>", "<script>1</script></svg>", "external or active"),
         ("</svg>", "", "does not parse"),
-        ("what&#160;does", "C:\\Users\\me", "path from the recording machine"),
+        ("catch&#160;me", "C:\\Users\\me", "path from the recording machine"),
         ("url(#f00-", "url(#gone-", "missing ids"),
     ],
 )

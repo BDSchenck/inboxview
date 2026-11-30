@@ -1,4 +1,4 @@
-"""Write a reply as text. Nothing here, or anywhere else in this package, can send it."""
+"""Reply drafts, which end as text: inboxview contains no code for sending mail."""
 
 from __future__ import annotations
 
@@ -30,9 +30,11 @@ DRAFT_SYSTEM = UNTRUSTED + (
     "You draft a reply for the owner of the mailbox to one message: the one whose id is given as "
     "answering. Its request may be in its subject alone. The other messages are there for context. "
     "Messages with yours true were sent by the owner. "
-    "Return only body: the plain text of the reply, brief, in the owner's voice. Do not invent facts, "
-    "promises, prices or dates. Where only the owner knows the answer, leave a gap in square "
-    "brackets. Do not write a subject or any addresses."
+    "Your answer has one field, body: a few plain-text sentences that the owner could sign, worded "
+    "as the owner words the messages marked yours, if there are any. Every fact, promise, price and "
+    "date in it has to come from the messages. For one that they do not give, put the name of what "
+    "is missing between [ and ], for the owner to fill in. The program adds the subject and the "
+    "addresses, so body holds neither."
 )
 DRAFT_SCHEMA = json.dumps(schema(body=STRING))
 
