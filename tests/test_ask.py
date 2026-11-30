@@ -190,6 +190,20 @@ def test_ids_run_on_from_one_conversation_to_the_next() -> None:
     assert sorted(named) == ["m1", "m2", "m3"]
 
 
+def test_the_schema_allows_every_id_the_prompt_shows_at_the_most_there_can_be() -> None:
+    # More conversations than are shown, each with more messages than are shown.
+    boxes = [
+        conv(*(msg(f"c{c}-{n}", f"The varnish {c}-{n} came.") for n in range(20))) for c in range(9)
+    ]
+    model = Model(claim("The varnish 5-19 came.", "m72", "It came."))
+    result = answer("varnish", boxes, model)
+    ((_, schema, prompt),) = model.calls
+    item = json.loads(schema)["properties"]["claims"]["items"]
+    shown = [m["id"] for c in json.loads(prompt)["conversations"] for m in c["messages"]]
+    assert shown == item["properties"]["message"]["enum"] and len(shown) == len(set(shown)) == 72
+    assert [c.message.id for c in result.claims] == ["c5-19"]
+
+
 def test_at_most_six_conversations_are_shown() -> None:
     many = [conv(msg(f"c{i}", f"varnish {i}")) for i in range(20)]
     model = Model()

@@ -2,9 +2,9 @@
 
 A terminal readout of who is waiting on you in a mailbox.
 
-**Alpha.** It reads a folder of `.eml` files or a Maildir, decides with deterministic rules which
-conversations need you, and shows the evidence for every decision. It never sends mail, never
-writes to the mailbox and makes no network connection.
+**Alpha.** It reads a folder of `.eml` files or a Maildir, decides which conversations need you,
+and shows the evidence for every decision. Deterministic rules decide unless you ask for Claude. It
+never sends mail and never writes to the mailbox.
 
 ## Try it
 
@@ -14,22 +14,52 @@ inboxview --demo
 inboxview eval
 ```
 
-`--demo` shows a synthetic mailbox: an invented company, invented people, a fixed clock.
+`--demo` shows a synthetic mailbox: an invented company, invented people, a fixed clock. Neither
+command needs Claude or a mailbox of yours.
 
 ## Use it
 
 ```
-inboxview --mailbox PATH --me you@example.org     the readout
-inboxview triage                                  the same, judging what is new
+inboxview --mailbox PATH --me you@example.org     the readout, by the rules
+inboxview triage [--backend rules|claude|replay]  the same, judging what is new
 inboxview explain c                               why conversation c is where it is
 inboxview done c                                  put c in CLEARED
 inboxview show c                                  put c in NEEDS YOU
+inboxview ask "QUESTION"                          an answer in quoted claims, or a refusal
+inboxview draft c [--body TEXT] [--out PATH]      a reply as text, or in a new file
+inboxview eval [--backend rules|claude|replay]    results on the synthetic mailbox
 inboxview --json                                  the whole snapshot
 ```
 
-Every command takes `--mailbox` and one or more `--me`. To leave them out, set `INBOXVIEW_MAILBOX`
-and `INBOXVIEW_ME` (comma-separated). `--json` prints addresses and message text: take care where
-you send it.
+Every command except `--demo` and `eval` takes `--mailbox` and one or more `--me`. To leave them
+out, set `INBOXVIEW_MAILBOX` and `INBOXVIEW_ME` (comma-separated). `--json` prints addresses and
+message text: take care where you send it.
+
+## What leaves your machine
+
+- The rules, `--demo`, `--backend replay` and `draft --body` are offline.
+- `triage` and `eval` with `--backend claude`, `ask`, and `draft` without `--body` run your own
+  `claude` command, which sends Anthropic what they use, under your account: message text and
+  some of what it quotes, with addresses, subjects and dates. `ask` adds your question, and `eval`
+  uses only the synthetic mailbox.
+- `triage` uses the conversations that only the rules have judged, `draft` the one you name, and
+  `ask` the six that best match your words, or none if no word matches.
+
+inboxview opens no connection of its own. It needs no API key and keeps any you have set from that
+command, which it finds on `PATH` but never in the current directory.
+
+## With Claude
+
+- `triage --backend claude` asks about each conversation that only the rules have judged, newest
+  first; `--limit N` asks about at most N. Claude may move a conversation, but may not clear a
+  direct, unanswered question or lift a `suspicious` mark. If Claude is missing, slow, over its
+  limit or quotes words that are not there, the rules' answer stands and the screen says so.
+- `ask` prints only claims whose quote is verbatim in a message, or `not in this mailbox`.
+- `draft` takes its recipients from the message headers, refuses a `suspicious` conversation and
+  only ever writes text. `--body` uses your own words, and `--out` never replaces a file.
+- `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail
+  included, and `--backend replay --recordings PATH` answers from it. A question that was not
+  recorded is an error, never a guess.
 
 ## What you see
 
@@ -47,16 +77,17 @@ your user state directory, or in `INBOXVIEW_STATE_DIR`, with short quotes from y
 
 ## How good is it?
 
-`inboxview eval` scores the rules against a small labelled synthetic mailbox and prints per-class
-precision and recall with Wilson 95% intervals, a confusion matrix, a majority-class baseline,
-paired injection cases and every failure. This is the development set, which the rules were built
-against. It says little about your own mail.
+`inboxview eval` scores the rules, or Claude, against a small labelled synthetic mailbox and prints
+per-class precision and recall with Wilson 95% intervals, a confusion matrix, a majority-class
+baseline, paired injection cases and every failure. The rules were written without its labels, but
+the set has been looked at since. It says little about your own mail.
 
 ## Limits
 
-- The rules know English request phrases and plain-text bodies. HTML, attachments and other
-  languages are not read for requests.
-- A quote proves that words are in a message, not what they mean.
+- The rules know English request phrases and plain-text bodies. HTML and attachments are not read,
+  by the rules or by Claude. Long messages and conversations are cut before Claude sees them.
+- A quote proves that words are in a message, not what they mean. Claude can quote correctly and
+  still be wrong.
 - From and Date headers are claims. The `suspicious` flag checks only lookalikes of your own
   domains and an internal sender with an outside Reply-To.
 - Unreadable or oversized files are skipped and counted at the top of the screen.

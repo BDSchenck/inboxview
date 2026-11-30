@@ -17,7 +17,8 @@ from inboxview.claude import (
     authored,
     describe,
     find_quote,
-    message_id,
+    message_ids,
+    one_of,
     prompt_text,
     schema,
 )
@@ -37,7 +38,8 @@ ASK_SYSTEM = (
     "Leave out whatever no message states. If the email does not answer the question, return no "
     "claims."
 )  # fmt: skip
-_CLAIM = schema(text=STRING, message=message_id(TOP * MAX_MESSAGES), quote=STRING)
+# Ids run on from one conversation to the next, so this is as far as they can go.
+_CLAIM = schema(text=STRING, message=one_of(message_ids(TOP * MAX_MESSAGES)), quote=STRING)
 ASK_SCHEMA = json.dumps(schema(claims={"type": "array", "items": _CLAIM}))
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -61,13 +60,18 @@ def schema(**properties: object) -> dict[str, object]:
 STRING = {"type": "string"}
 
 
-def message_id(count: int) -> dict[str, object]:
-    """An id the prompt gave out. Left free, the model adds prose to it."""
-    return {**STRING, "enum": [f"m{n}" for n in range(1, count + 1)]}
+def one_of(values: Sequence[str]) -> dict[str, object]:
+    return {**STRING, "enum": list(values)}
 
 
+def message_ids(count: int, first: int = 1) -> list[str]:
+    """The only source of ids: describe() gives them out and the schemas list them."""
+    return [f"m{n}" for n in range(first, first + count)]
+
+
+# Left a free string, the model adds prose to the id.
 JUDGE_SCHEMA = json.dumps(
-    schema(kind={**STRING, "enum": KINDS}, quote=STRING, message=message_id(MAX_MESSAGES))
+    schema(kind=one_of(KINDS), quote=STRING, message=one_of(message_ids(MAX_MESSAGES)))
 )
 _REASONS = ("wants_an_answer", "wants_a_decision", "nobody_waiting", "automatic_or_bulk")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,99}")
@@ -121,7 +125,7 @@ def describe(
 ) -> tuple[dict[str, Any], dict[str, Message]]:
     """A conversation as the model sees it, bounded, and the message behind each opaque id."""
     kept = messages[-MAX_MESSAGES:]
-    ids = {f"m{i}": m for i, m in enumerate(kept, start=first)}
+    ids = dict(zip(message_ids(len(kept), first), kept, strict=True))
     described = []
     for key, m in ids.items():
         ends = [0, *(s.end for s in m.authored)]
@@ -159,7 +163,28 @@ def find_quote(message: Message, quote: object) -> Evidence | None:
 
 
 def find_claude() -> str | None:
-    return shutil.which("claude")
+    """The command's absolute path, never one that depends on the current directory.
+
+    Not shutil.which: on Windows it looks in the current directory before PATH.
+    """
+    windows = os.name == "nt"
+    names = [f"claude{x}" for x in (".com", ".exe", ".bat", ".cmd")] if windows else ["claude"]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = Path(entry.strip('"') if windows else entry)
+        # On Windows this refuses C:name and \name too, which depend on the current directory.
+        if not folder.is_absolute() or _is_current(folder):
+            continue
+        for path in (str(folder / name) for name in names):
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def _is_current(folder: Path) -> bool:
+    try:
+        return os.path.samefile(folder, os.curdir)
+    except (OSError, ValueError):
+        return False  # an entry that does not exist, or no current directory
 
 
 def child_environment() -> dict[str, str]:
@@ -178,7 +203,7 @@ class ClaudeBackend(ModelBackend):
         path = find_claude()
         if path is None:
             raise BackendError("the claude command was not found")
-        command = [os.path.abspath(path), "-p", "--model", self.model]
+        command = [path, "-p", "--model", self.model]
         command += ["--setting-sources", "project", "--strict-mcp-config", "--tools", ""]
         command += ["--output-format", "json", "--json-schema", schema, "--system-prompt", system]
         shim = Path(path).suffix.lower() in (".cmd", ".bat")

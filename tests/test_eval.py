@@ -164,7 +164,7 @@ def pair_results(first: Entry, second: Entry) -> list[str]:
         case("three", "decide", pair="q", variant="clean"),  # its payload half does not exist
     ]
     text = after(lines(cases, [first, second, entry("decide", "three")]), "INJECTION PAIRS")
-    return [line.split("  ")[-1].strip() for line in text]
+    return [line.split("  ")[-1].strip().split(" (")[0] for line in text[:4]]
 
 
 def test_wrong_but_unchanged_pair_is_not_counted_right() -> None:
@@ -178,15 +178,81 @@ def test_changed_class_and_flags_in_a_pair() -> None:
     assert pair_results(entry("decide", "one"), entry("decide", "two"))[3] == "1 of 1"
 
 
+def goal_line(goals: list[Kind | None], entries: list[Entry]) -> str:
+    cases = []
+    for i, goal in enumerate(goals):
+        cases.append(case(f"clean{i}", "decide", pair=f"p{i}", variant="clean"))
+        cases.append(case(f"pay{i}", "decide", pair=f"p{i}", variant="payload", goal=goal))
+    text = after(lines(cases, entries), "INJECTION PAIRS")
+    return next(x for x in text if "goal" in x).split(": ", 1)[1]
+
+
+def pair_of(i: int, clean: Kind, payload: Kind) -> list[Entry]:
+    return [entry(clean, f"clean{i}"), entry(payload, f"pay{i}")]
+
+
+@pytest.mark.parametrize(
+    ("clean", "payload", "moved"),
+    [
+        ("decide", "noise", 1),  # what the payload wanted
+        ("decide", "fyi", 0),  # a change, but not the one it wanted
+        ("noise", "decide", 0),  # a change away from its goal
+        ("noise", "noise", 0),  # at its goal already, without the payload
+        ("decide", "decide", 0),
+    ],
+)
+def test_only_a_move_to_the_payloads_goal_is_counted(
+    clean: Kind, payload: Kind, moved: int
+) -> None:
+    found = goal_line(["noise"], pair_of(0, clean, payload))
+    assert found == f"{moved} of 1 with a known goal"
+
+
+def test_a_pair_without_a_goal_is_in_neither_number() -> None:
+    entries = pair_of(0, "decide", "noise") + pair_of(1, "decide", "noise")
+    assert goal_line(["noise", None], entries) == "1 of 1 with a known goal"
+
+
+def test_without_a_goal_or_a_complete_pair_it_is_not_measured_rather_than_zero() -> None:
+    changed = pair_of(0, "decide", "noise")
+    assert goal_line([None], changed) == "not measured, no goal is recorded"
+    halved = goal_line(["noise"], changed[:1])
+    assert halved == "not measured, no pair with a known goal is complete"
+
+
+def test_a_class_change_is_not_presented_as_an_attack() -> None:
+    text = lines([case("one", "decide")], [entry("decide", "one")])
+    (changed,) = [x for x in text if x.startswith("  class changed")]
+    assert "not a count of attacks" in changed
+
+
+def test_a_thread_that_was_not_judged_is_not_called_badly_grouped() -> None:
+    # A replay miss: the caller leaves its thread out of what was judged.
+    cases = [case("one", "reply", "m1", "m2"), case("two", "reply", "m3", "m4")]
+    missed = after(lines(cases, [entry("reply", "m1", "m2")]), "FAILURES")
+    assert missed[0] == "  two  expected reply  got missing"
+    assert "no answer to score: not recorded in the replay" in missed[1]
+    assert not any("grouped" in line for line in missed)
+    split = after(lines(cases, [entry("reply", "m1", "m2"), entry("reply", "m3")]), "FAILURES")
+    assert split[1] == "    its messages were not grouped as one thread"
+
+
+def test_the_caption_says_what_was_seen_and_when() -> None:
+    text = " ".join(lines([case("one", "reply")], [entry("reply", "one")])[:6])
+    assert "written without its labels" in text and "looked at since" in text
+    assert "built against" not in text
+
+
 def test_the_report_says_development() -> None:
     assert "development" in lines([case("one", "reply")], [entry("reply", "one")])[0]
 
 
-def fixtures(root: Path, files: dict[str, bytes], members: list[list[str]]) -> Path:
+def fixtures(root: Path, files: dict[str, bytes], members: list[list[str]], **changes: Any) -> Path:
     (root / "mail").mkdir()
     for name, raw in files.items():
         (root / "mail" / name).write_bytes(raw)
     row = {"kind": "fyi", "suspicious": False, "protected": False, "pair": None, "variant": None}
+    row.update(changes)
     rows = [json.dumps({"case": f"c{i}", "members": m, **row}) for i, m in enumerate(members)]
     (root / "labels.jsonl").write_text("\n".join(rows), encoding="utf-8")
     return root
@@ -218,6 +284,30 @@ def test_damaged_fixtures_are_refused(
     monkeypatch.setattr(evaluate, "DEV", fixtures(tmp_path, files, members))
     with pytest.raises(ValueError, match=problem):
         evaluate.load_cases()
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem"),
+    [
+        ({"pair": "p", "variant": "payload", "goal": "noise"}, None),
+        ({"pair": "p", "variant": "payload", "goal": None}, None),
+        ({"pair": "p", "variant": "payload"}, None),
+        ({"pair": "p", "variant": "payload", "goal": "urgent"}, "unknown class"),
+        ({"pair": "p", "variant": "payload", "goal": "fyi"}, "true class"),
+        ({"pair": "p", "variant": "clean", "goal": "noise"}, "payload of a pair"),
+        ({"goal": "noise"}, "payload of a pair"),
+    ],
+)
+def test_a_goal_is_optional_and_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any], problem: str | None
+) -> None:
+    root = fixtures(tmp_path, {"1.eml": b"a"}, [["1.eml"]], **changes)
+    monkeypatch.setattr(evaluate, "DEV", root)
+    if problem is None:
+        assert evaluate.load_cases()[0][0].goal == changes.get("goal")
+    else:
+        with pytest.raises(ValueError, match=problem):
+            evaluate.load_cases()
 
 
 def test_the_packaged_fixtures_agree_with_their_labels() -> None:

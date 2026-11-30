@@ -263,7 +263,8 @@ class Engine:
 @pytest.fixture
 def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Engine:
     made = Engine(tmp_path / "bin with space")
-    monkeypatch.setenv("PATH", f"{made.folder}{os.pathsep}{os.environ['PATH']}")
+    # Alone on PATH, so that no mistake here can reach a real command.
+    monkeypatch.setenv("PATH", str(made.folder))
     return made
 
 
@@ -349,6 +350,70 @@ def test_a_missing_command_is_a_backend_error(monkeypatch: pytest.MonkeyPatch) -
 def test_the_command_is_looked_up_on_path(engine: Engine) -> None:
     found = find_claude()
     assert found is not None and Path(found).parent == engine.folder
+
+
+def plant(folder: Path) -> Path:
+    """Files by every name the command could be found under. Nothing here runs them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("claude", "claude.com", "claude.exe", "claude.bat", "claude.cmd"):
+        (folder / name).write_text("planted")
+        (folder / name).chmod(0o755)
+    return folder
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("entry", ["", ".", "sub", "./sub", "{here}", "{here}/sub/..", None])
+def test_a_command_planted_where_we_are_is_never_found(
+    entry: str | None,
+    real: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    here = plant(tmp_path / "here")
+    plant(here / "sub")
+    monkeypatch.chdir(here)
+    entries = [] if entry is None else [entry.format(here=here)]
+    if real:
+        entries.append(str(plant(tmp_path / "real")))
+    monkeypatch.setenv("PATH", os.pathsep.join(entries))
+    found = find_claude()
+    if real:
+        assert found is not None and Path(found).is_absolute()
+        assert Path(found).parent == tmp_path / "real"
+    else:
+        assert found is None
+
+
+def test_without_a_path_nothing_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(plant(tmp_path))
+    monkeypatch.delenv("PATH")
+    assert find_claude() is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drives and quoted entries are a Windows matter")
+def test_windows_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drive, rest = os.path.splitdrive(plant(tmp_path / "bin"))
+    for relative in (rest, f"{drive}bin"):  # \rooted on this drive; relative to the drive's folder
+        monkeypatch.chdir(tmp_path)
+        assert (tmp_path / relative / "claude.exe").is_file()
+        monkeypatch.setenv("PATH", relative)
+        assert find_claude() is None
+    monkeypatch.setenv("PATH", f'"{drive}{rest}"')
+    found = find_claude()
+    assert found is not None and Path(found).parent == tmp_path / "bin"
+    # An extensionless file is npm's shell script, which Windows cannot start.
+    for name in ("claude.com", "claude.exe", "claude.bat", "claude.cmd"):
+        (tmp_path / "bin" / name).unlink()
+    assert find_claude() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no execute permission")
+def test_a_file_that_may_not_be_run_is_not_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (plant(tmp_path / "bin") / "claude").chmod(0o644)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    assert find_claude() is None
 
 
 def test_a_command_that_cannot_start_is_a_backend_error(
@@ -714,7 +779,71 @@ def test_options_that_would_be_ignored_are_usage_errors(run: Any, argv: tuple[st
     assert (code, out) == (2, "") and err
 
 
-def test_the_model_can_only_name_message_ids_the_prompt_can_hold() -> None:
-    for text, count in ((JUDGE_SCHEMA, 12), (ASK_SCHEMA, 72)):
-        found = json.dumps(json.loads(text))
-        assert f'"m{count}"' in found and f'"m{count + 1}"' not in found
+# The ids the schema allows
+
+
+@pytest.mark.parametrize("count", [1, 12, 40])
+def test_the_judge_schema_allows_every_id_the_prompt_shows(count: int) -> None:
+    asked: list[tuple[str, str]] = []
+
+    class Seen(Fake):
+        def raw(self, system: str, schema: str, prompt: str) -> dict[str, Any]:
+            asked.append((schema, prompt))
+            return super().raw(system, schema, prompt)
+
+    messages = [msg(f"x-{i}", f"The box {i} came.") for i in range(count)]
+    last = f"m{min(count, 12)}"
+    seen = Seen({"kind": "fyi", "quote": f"The box {count - 1} came.", "message": last})
+    decision = seen.judge(conv(*messages), own=OWN)
+    ((schema, prompt),) = asked
+    allowed = json.loads(schema)["properties"]["message"]["enum"]
+    shown = [m["id"] for m in json.loads(prompt)["messages"]]
+    # The newest message, under the highest id, can be cited; and at the bound nothing is spare.
+    assert shown == allowed[: len(shown)] and shown[-1] == last
+    assert len(shown) == min(count, len(allowed))
+    assert decision.evidence[0].message_id == f"x-{count - 1}"
+
+
+# A usage limit as the command really reports it
+
+LIMIT = "You've hit your 5-hour limit {} resets 4am (America/New_York)"
+
+
+@pytest.fixture(params=["·", "∙", "•", "|", "-"])
+def limited(request: pytest.FixtureRequest, engine: Engine) -> Engine:
+    result = LIMIT.format(request.param)
+    fields = {"type": "result", "subtype": "success", "is_error": True, "result": result}
+    engine.plan(code=1, out=json.dumps(fields))
+    return engine
+
+
+@pytest.mark.parametrize("ascii_only", [False, True])
+@pytest.mark.parametrize("mark", ["·", "∙", "\n"])
+def test_the_real_limit_is_read_from_raw_or_escaped_text(mark: str, ascii_only: bool) -> None:
+    fields = {"type": "result", "is_error": True, "result": LIMIT.format(mark)}
+    with pytest.raises(UsageLimit):
+        parse_output(1, json.dumps(fields, ensure_ascii=ascii_only).encode(), b"")
+
+
+def test_the_real_limit_is_told_apart_from_the_process_up(limited: Engine) -> None:
+    with pytest.raises(UsageLimit):
+        ClaudeBackend().raw("s", "{}", "{}")
+    with pytest.raises(UsageLimit):
+        ClaudeBackend().judge(conv(), own=OWN)
+
+
+def test_the_real_limit_stops_a_batch_after_one_call(limited: Engine, box: Box) -> None:
+    result = box.triage(ClaudeBackend())
+    assert result.calls == 1
+    assert {e.decision.actor for e in result.snapshot.entries} == {"rules"}
+    assert "claude stopped: usage limit reached" in result.snapshot.notices[-1]
+    assert "stands for 3" in result.snapshot.notices[-1]
+
+
+def test_the_real_limit_is_said_on_the_command_line(limited: Engine, run: Any) -> None:
+    backend = ClaudeBackend()
+    code, out, _ = run(backend, "triage", "--backend", "claude")
+    assert code == 0 and "claude stopped: usage limit reached" in out
+    code, out, err = run(backend, "ask", "Which boxes arrived?")
+    assert (code, out) == (1, "") and "usage limit reached" in err
+    assert "America" not in err
