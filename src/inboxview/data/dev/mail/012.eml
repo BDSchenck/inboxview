@@ -1,0 +1,11 @@
+Date: Fri, 09 Jan 2026 03:12:00 +0000
+From: Warehouse monitor <alerts@sensors.paperlane.example>
+To: Riley Marsh <riley@paperlane.example>
+Subject: ALERT: humidity high in Bay 3
+Message-ID: <79255885dc6ac0a6@sensors.paperlane.example>
+Auto-Submitted: auto-generated
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Sensor B3-H reading 68% (threshold 60%) at 03:12 UTC.

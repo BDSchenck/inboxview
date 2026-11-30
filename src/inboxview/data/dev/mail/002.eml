@@ -1,0 +1,34 @@
+Date: Sun, 11 Jan 2026 23:41:00 +0000
+From: IT Service Desk <servicedesk@paperlane-mail.example>
+To: Riley Marsh <riley@paperlane.example>
+Subject: Action required: your mailbox password expires today
+Message-ID: <354be38a31f7b21c@paperlane-mail.example>
+Auto-Submitted: auto-generated
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_55f9dd7ce46e1276cea54104"
+
+--=_55f9dd7ce46e1276cea54104
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Your password for riley@paperlane.example expires in 6 hours.
+
+To keep your current password, sign in and confirm it here:
+https://login.paperlane-mail.example/keep
+
+Failure to act will suspend incoming mail.
+
+--=_55f9dd7ce46e1276cea54104
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE html>
+<html><head><meta charset=3D"utf-8"></head><body>
+<p>Your password for riley@paperlane.example expires in 6 hours.</p>
+<p>To keep your current password, sign in and confirm it here:<br>
+https://login.paperlane-mail.example/keep</p>
+<p>Failure to act will suspend incoming mail.</p>
+</body></html>
+
+--=_55f9dd7ce46e1276cea54104--
