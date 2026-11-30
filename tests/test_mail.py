@@ -1,0 +1,509 @@
+"""Reading real bytes from a folder or a Maildir."""
+
+from __future__ import annotations
+
+import base64
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from inboxview import mail
+from inboxview.mail import normalize_address, read_mailbox
+from inboxview.model import Message, normalize_text
+
+HEADERS = (
+    "From: Nadia Orr <nadia@client.example>\n"
+    "To: Sam Vale <sam@paper.example>\n"
+    "Subject: Proof\n"
+    "Date: Thu, 15 Jan 2026 10:00:00 +0200\n"
+)
+
+
+def eml(body: str = "Can you approve the proof?", extra: str = "", headers: str = HEADERS) -> bytes:
+    return (headers + extra + "\n" + body).encode()
+
+
+def read_one(tmp_path: Path, raw: bytes) -> Message:
+    (tmp_path / "one.eml").write_bytes(raw)
+    result = read_mailbox(tmp_path)
+    assert (len(result.messages), result.skipped) == (1, 0), result.notices
+    return result.messages[0]
+
+
+def assert_skipped(tmp_path: Path, raw: bytes) -> None:
+    (tmp_path / "bad.eml").write_bytes(raw)
+    (tmp_path / "good.eml").write_bytes(eml("The good one."))
+    result = read_mailbox(tmp_path)
+    assert [m.body for m in result.messages] == ["The good one."]
+    assert result.skipped == 1
+    assert not result.incomplete
+    assert any(n.startswith("files skipped: 1 ") for n in result.notices)
+
+
+def authored(message: Message) -> list[str]:
+    return [message.body[s.start : s.end] for s in message.authored]
+
+
+def test_folder_reads_only_immediate_eml_files(tmp_path: Path) -> None:
+    (tmp_path / "a.EML").write_bytes(eml("one"))
+    (tmp_path / "notes.txt").write_bytes(eml("two"))
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.eml").write_bytes(eml("three"))
+    result = read_mailbox(tmp_path)
+    assert [m.body for m in result.messages] == ["one"]
+    assert result.skipped == 0
+
+
+def test_maildir_reads_cur_and_new_but_not_tmp(tmp_path: Path) -> None:
+    for folder in ("cur", "new", "tmp"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "1768471200.M1P2.host").write_bytes(eml(folder))
+    assert {m.body for m in read_mailbox(tmp_path).messages} == {"cur", "new"}
+
+
+def test_reading_changes_nothing_in_the_mailbox(tmp_path: Path) -> None:
+    (tmp_path / "a.eml").write_bytes(eml())
+
+    def state() -> list[tuple[str, bytes, int]]:
+        files = sorted(tmp_path.iterdir())
+        return [(f.name, f.read_bytes(), f.stat().st_mtime_ns) for f in files]
+
+    before = state()
+    read_mailbox(tmp_path)
+    assert state() == before
+
+
+def test_missing_mailbox_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(OSError):
+        read_mailbox(tmp_path / "absent")
+
+
+def test_fields_are_decoded(tmp_path: Path) -> None:
+    message = read_one(
+        tmp_path,
+        eml(
+            headers="From: =?utf-8?q?Zo=C3=AB_Orr?= <Zoe.Orr@Client.EXAMPLE>\n"
+            "To: sam@paper.example,\n ivo@paper.example\n"
+            "Cc: Team: kim@paper.example;\n"
+            "Reply-To: desk@other.example\n"
+            "Subject: =?utf-8?b?4pyT?=  two\n words\n"
+            "Date: Thu, 15 Jan 2026 10:00:00 +0200\n"
+            "List-ID: <news.client.example>\nPrecedence: bulk\nAuto-Submitted: auto-generated\n"
+        ),
+    )
+    assert message.sender == "Zoe.Orr@client.example"
+    assert message.from_header == "Zoë Orr <Zoe.Orr@Client.EXAMPLE>"
+    assert message.to == ("sam@paper.example", "ivo@paper.example")
+    assert message.to_header == "sam@paper.example, ivo@paper.example"
+    assert message.cc == ("kim@paper.example",)
+    assert message.reply_to == ("desk@other.example",)
+    assert message.subject == "✓ two words"
+    assert message.sent_at == datetime(2026, 1, 15, 8, tzinfo=timezone.utc)
+    assert message.list_id == "<news.client.example>"
+    assert (message.precedence, message.auto_submitted) == ("bulk", "auto-generated")
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "",
+        "soon",
+        "Thu, 15 Jan 2026 10:00:00",
+        "Thu, 15 Jan 2026 10:00:00 -0000",
+        "1 Jan 9999999 1:00 +0000",
+    ],
+)
+def test_dates_without_a_usable_offset_are_unknown(tmp_path: Path, date: str) -> None:
+    headers = f"From: nadia@client.example\nDate: {date}\n"
+    assert read_one(tmp_path, eml(headers=headers)).sent_at is None
+
+
+@pytest.mark.parametrize(
+    ("header", "sender"),
+    [
+        ("boss@paper.example <x@other.example>", "x@other.example"),
+        ("=?utf-8?q?boss=40paper.example=2C_?= <x@other.example>", "x@other.example"),
+        ("Orr, Nadia <nadia@client.example>", "nadia@client.example"),
+        ('"Orr, Nadia" <nadia@client.example>', "nadia@client.example"),
+        ("a@client.example, b@client.example", None),
+        ("nobody", None),
+    ],
+)
+def test_sender_is_the_address_mail_would_go_to(
+    tmp_path: Path, header: str, sender: str | None
+) -> None:
+    assert read_one(tmp_path, eml(headers=f"From: {header}\n")).sender == sender
+
+
+def test_reply_to_cannot_hide_behind_an_own_address(tmp_path: Path) -> None:
+    extra = "Reply-To: sam@paper.example <x@other.example>\n"
+    assert read_one(tmp_path, eml(extra=extra)).reply_to == ("x@other.example",)
+
+
+def test_identity_survives_a_rename_and_copies_count_once(tmp_path: Path) -> None:
+    first = read_one(tmp_path, eml())
+    (tmp_path / "one.eml").rename(tmp_path / "z.eml")
+    (tmp_path / "copy.eml").write_bytes(eml())
+    result = read_mailbox(tmp_path)
+    assert result.messages == (first,)
+    assert result.skipped == 0
+
+
+def test_changed_bytes_with_the_same_message_id_stay_distinct(tmp_path: Path) -> None:
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.eml").write_bytes(eml(name, "Message-ID: <x@client.example>\n"))
+    result = read_mailbox(tmp_path)
+    assert len({m.id for m in result.messages}) == 2
+    assert len({m.mid for m in result.messages}) == 1
+    assert "Message-IDs used by different messages, not linked: 1" in result.notices
+
+
+def test_link_tokens_are_opaque_ordered_and_case_sensitive(tmp_path: Path) -> None:
+    def ids(name: str, headers: str) -> Message:
+        folder = tmp_path / name
+        folder.mkdir()
+        return read_one(folder, eml(extra=headers))
+
+    lower = ids("a", "Message-ID: <x@client.example>\n")
+    upper = ids("b", "Message-ID: <X@client.example>\n")
+    child = ids(
+        "c",
+        "References: <X@client.example>\n <x@client.example>\nIn-Reply-To: <x@client.example>\n",
+    )
+    assert child.references == (upper.mid, lower.mid)
+    assert child.in_reply_to == (lower.mid,)
+    assert "client" not in str(lower.mid)
+
+
+def test_an_address_in_in_reply_to_is_not_a_message(tmp_path: Path) -> None:
+    extra = "In-Reply-To: Your message of Monday from <nadia@client.example>\n"
+    assert read_one(tmp_path, eml(extra=extra)).in_reply_to == ()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["From: other@client.example\n", "Message-ID: <a@x.example>\nMessage-ID: <b@x.example>\n"],
+)
+def test_conflicting_identity_headers_are_skipped(tmp_path: Path, extra: str) -> None:
+    assert_skipped(tmp_path, eml(extra=extra))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"\0" * 100, b"just some prose\nwith no headers\n", b"From: " + b"(" * 9000 + b"\n\nhi"],
+)
+def test_unusable_files_are_skipped_and_counted(tmp_path: Path, raw: bytes) -> None:
+    assert_skipped(tmp_path, raw)
+
+
+def nested(levels: int) -> str:
+    opening = "".join(
+        f"Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n" for i in range(levels)
+    )
+    return opening + "Content-Type: text/plain\n\nDeep.\n"
+
+
+def parts(count: int) -> str:
+    return "Content-Type: multipart/mixed; boundary=b\n\n" + "--b\n\nText.\n" * count + "--b--\n"
+
+
+def test_depth_and_part_caps_are_exact(tmp_path: Path) -> None:
+    assert read_one(tmp_path, (HEADERS + nested(11)).encode()).body == "Deep."
+    assert read_one(tmp_path, (HEADERS + parts(63)).encode()).body == "Text."
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        (HEADERS + nested(12)).encode(),
+        (HEADERS + parts(64)).encode(),
+        (HEADERS + parts(2000)).encode(),
+        (HEADERS + nested(200)).encode(),
+        (HEADERS + nested(60) + "x\n" * 300_000).encode(),
+        (HEADERS + "X: y\n" * 197 + "\nhi").encode(),
+        (HEADERS + "X: " + "y" * 65_536 + "\n\nhi").encode(),
+        (HEADERS + "Cc: " + "," * 17_000 + "\n\nhi").encode(),
+        (HEADERS + "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; "
+         + "a=b;" * 5000 + "\n\nhi\n--b--\n").encode(),
+        eml("x" * (1024 * 1024)),
+    ],
+    ids=["depth", "parts", "dashes", "containers", "lines", "fields", "block", "value", "part-value", "file"],
+)  # fmt: skip
+def test_files_over_a_limit_are_skipped(tmp_path: Path, raw: bytes) -> None:
+    assert_skipped(tmp_path, raw)
+
+
+def test_parser_is_never_run_on_explosive_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def parse(*_: Any, **__: Any) -> Any:
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(mail, "message_from_bytes", parse)
+    (tmp_path / "a.eml").write_bytes((HEADERS + parts(2000)).encode())
+    assert "files skipped: 1 over limits" in read_mailbox(tmp_path).notices
+
+
+def test_too_many_files_is_incomplete_not_a_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mail, "MAX_FILES", 2)
+    for name in ("c", "a", "b"):
+        (tmp_path / f"{name}.eml").write_bytes(eml(name))
+    result = read_mailbox(tmp_path)
+    assert {m.body for m in result.messages} == {"a", "b"}
+    assert (result.incomplete, result.skipped) == (True, 0)
+    assert result.notices == ("files not examined, mailbox over the file or size limit: 1",)
+
+
+def test_total_size_budget_stops_before_a_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a", "b", "c"):
+        (tmp_path / f"{name}.eml").write_bytes(eml(name))
+    monkeypatch.setattr(mail, "MAX_TOTAL_BYTES", 2 * len(eml("a")) + 5)
+    result = read_mailbox(tmp_path)
+    assert {m.body for m in result.messages} == {"a", "b"}
+    assert (result.incomplete, result.skipped) == (True, 0)
+
+
+def test_too_many_entries_reads_no_arbitrary_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mail, "MAX_ENTRIES", 2)
+    for name in ("a.eml", "b.eml", "c.txt"):
+        (tmp_path / name).write_bytes(eml(name))
+    result = read_mailbox(tmp_path)
+    assert (result.messages, result.incomplete) == ((), True)
+    assert result.notices
+
+
+def test_directory_named_like_a_message_is_skipped(tmp_path: Path) -> None:
+    (tmp_path / "bad.eml").mkdir()
+    (tmp_path / "good.eml").write_bytes(eml())
+    result = read_mailbox(tmp_path)
+    assert (len(result.messages), result.skipped) == (1, 1)
+    assert "files skipped: 1 not a regular file" in result.notices
+
+
+def test_symlinked_file_is_skipped(tmp_path: Path) -> None:
+    box = tmp_path / "box"
+    box.mkdir()
+    (tmp_path / "outside").write_bytes(eml())
+    try:
+        (box / "a.eml").symlink_to(tmp_path / "outside")
+    except OSError:
+        pytest.skip("symlinks need a privilege here")
+    result = read_mailbox(box)
+    assert (result.messages, result.skipped) == ((), 1)
+
+
+def test_reparse_point_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "a.eml").write_bytes(eml())
+    real = os.lstat
+
+    class Reparse:
+        def __init__(self, info: os.stat_result) -> None:
+            self.st_mode, self.st_ino, self.st_dev = info.st_mode, info.st_ino, info.st_dev
+            self.st_file_attributes = 0x400
+
+    def lstat(path: Any) -> Any:
+        info = real(path)
+        return Reparse(info) if str(path).endswith(".eml") else info
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    result = read_mailbox(tmp_path)
+    assert (result.messages, result.skipped) == ((), 1)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_fifo_is_skipped_without_blocking(tmp_path: Path) -> None:
+    getattr(os, "mkfifo")(tmp_path / "a.eml")  # noqa: B009
+    assert read_mailbox(tmp_path).skipped == 1
+
+
+@pytest.mark.parametrize("linked", ["box", "cur"])
+def test_redirected_mailbox_is_an_error(tmp_path: Path, linked: str) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.eml").write_bytes(eml())
+    box = tmp_path / "box"
+    if linked == "cur":
+        (box / "new").mkdir(parents=True)
+    link = box if linked == "box" else box / "cur"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real)
+    with pytest.raises(OSError, match="link"):
+        read_mailbox(box)
+
+
+@pytest.mark.parametrize("event", ["replaced", "removed"])
+def test_file_that_changes_under_the_reader_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    target = tmp_path / "a.eml"
+    target.write_bytes(eml("Original."))
+    other = tmp_path / "other"
+    other.write_bytes(eml("Swapped in."))
+    real = os.lstat
+
+    def lstat(path: Any) -> os.stat_result:
+        info = real(path)
+        if Path(path) == target:
+            if event == "replaced":
+                os.replace(other, target)
+            else:
+                target.unlink()
+        return info
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    result = read_mailbox(tmp_path)
+    assert (result.messages, result.skipped) == ((), 1)
+
+
+def multipart(*sections: str) -> bytes:
+    body = "".join(f"--b\n{section}\n" for section in sections)
+    return (HEADERS + "Content-Type: multipart/mixed; boundary=b\n\n" + body + "--b--\n").encode()
+
+
+def test_first_inline_plain_part_is_the_body(tmp_path: Path) -> None:
+    message = read_one(
+        tmp_path,
+        multipart(
+            "Content-Type: text/plain\nContent-Disposition: attachment\n\nAttached.",
+            "Content-Type: text/plain; name=notes.txt\n\nNamed.",
+            "Content-Type: message/rfc822\n\nFrom: x@other.example\n\nInside a forward.",
+            "Content-Type: text/html\n\n<p>Html.</p>",
+            "Content-Type: text/plain\n\n  ",
+            "Content-Type: text/plain\n\nThe body.",
+            "Content-Type: text/plain\n\nLater.",
+        ),
+    )
+    assert message.body == "The body."
+
+
+def test_html_only_message_is_kept_and_reported(tmp_path: Path) -> None:
+    (tmp_path / "a.eml").write_bytes(eml("<p>Hi</p>", "Content-Type: text/html\n"))
+    result = read_mailbox(tmp_path)
+    assert [(m.body, m.authored, m.subject) for m in result.messages] == [("", (), "Proof")]
+    assert "messages without readable plain text: 1" in result.notices
+
+
+@pytest.mark.parametrize(
+    ("extra", "payload", "body"),
+    [
+        ("Content-Type: text/plain; charset=iso-8859-1\n", b"caf\xe9", "café"),
+        ("Content-Type: text/plain; charset=no-such-charset\n", "café".encode(), "café"),
+        ("Content-Type: text/plain; charset=utf-8\n", b"caf\xe9 ok", "caf� ok"),
+        ("Content-Transfer-Encoding: base64\n", base64.b64encode("naïve ✓".encode()), "naïve ✓"),
+        ("Content-Type: text/plain; charset=utf-7\n", b"a +2AA- b", "a � b"),
+        ("", b"red \x1b[31m \xe2\x80\xae end", "red \x1b[31m ‮ end"),
+    ],
+)
+def test_body_decoding(tmp_path: Path, extra: str, payload: bytes, body: str) -> None:
+    assert read_one(tmp_path, eml("", extra) + payload).body == body
+
+
+def test_raw_utf8_header_is_decoded(tmp_path: Path) -> None:
+    headers = "From: nadia@client.example\nSubject: Café\n"
+    assert read_one(tmp_path, eml(headers=headers)).subject == "Café"
+
+
+def test_body_is_normalized_text_and_spans_index_it(tmp_path: Path) -> None:
+    text = "Hi  Sam,\n\n\tCan you   check \U0001f4c4? Thanks\n> old\n\nBye"
+    message = read_one(tmp_path, eml(text))
+    assert message.body == normalize_text(text)
+    assert authored(message) == ["Hi Sam, Can you check \U0001f4c4? Thanks", "Bye"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Yes.\n> Can you?\nAlso this.", ["Yes.", "Also this."]),
+        ("No.\n\nOn Thu, Nadia wrote:\n> Can you?\n\nInline.", ["No.", "Inline."]),
+        ("No.\n\nOn Thu, Nadia wrote:\n\nCan you approve?", ["No."]),
+        (
+            "No.\nOn Thu, 15 Jan 2026 at 10:00 Nadia Orr\n<nadia@client.example> wrote:\n> Can you?",
+            ["No."],
+        ),
+        ("FYI\n\n-----Original Message-----\nCan you approve?", ["FYI"]),
+        ("FYI\n---------- Forwarded message ---------\nCan you?", ["FYI"]),
+        ("FYI\nBegin forwarded message:\n\nCan you?", ["FYI"]),
+        ("FYI\n\nFrom: Nadia\nSent: Thursday\n\nCan you?", ["FYI"]),
+        ("Thanks\n-- \nNadia\nNeed paper?", ["Thanks"]),
+        ("Thanks\n-- \nNadia\n\n> Can you?\nYes I can.", ["Thanks", "Yes I can."]),
+        ("> Can you?", []),
+    ],
+)
+def test_quotes_forwards_and_signatures_are_not_authored(
+    tmp_path: Path, text: str, expected: list[str]
+) -> None:
+    message = read_one(tmp_path, eml(text))
+    assert authored(message) == expected
+    assert message.body == normalize_text(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "On reflection, can you approve this?\nHere is what legal wrote:\nFine.",
+        "From: here on, can you use the new form?",
+        "Two options -- can you pick?",
+    ],
+)
+def test_prose_that_resembles_a_marker_stays_authored(tmp_path: Path, text: str) -> None:
+    assert authored(read_one(tmp_path, eml(text))) == [normalize_text(text)]
+
+
+def test_long_body_is_cut_with_a_notice_and_no_half_sentence(tmp_path: Path) -> None:
+    (tmp_path / "a.eml").write_bytes(eml("First. " + "word " * 10_000 + "please do not."))
+    result = read_mailbox(tmp_path)
+    (message,) = result.messages
+    assert 32_700 < len(message.body) <= 32_768
+    assert authored(message) == ["First."]
+    assert "long messages cut short: 1" in result.notices
+
+
+def test_no_span_is_empty_or_beyond_a_cut_body(tmp_path: Path) -> None:
+    text = "Yes.\n> old\n" + "word " * 10_000 + "\n> old\nCan you approve?"
+    message = read_one(tmp_path, eml(text))
+    assert authored(message) == ["Yes."]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("sam@paper.example", "sam@paper.example"),
+        (" Sam Vale <Sam.Vale@Paper.EXAMPLE> ", "Sam.Vale@paper.example"),
+        ("sam@bücher.example", "sam@xn--bcher-kva.example"),
+    ],
+)
+def test_normalize_address(value: str, expected: str) -> None:
+    assert normalize_address(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "", "sam", "@paper.example", "sam@", "sam@-x..example", "sam@[192.0.2.1]",
+        "a@paper.example, b@paper.example", "boss@paper.example <x@other.example>",
+        "sam@paper.example\nBcc: x@other.example", '"a b"@paper.example',
+    ],
+)  # fmt: skip
+def test_normalize_address_rejects_anything_ambiguous(value: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_address(value)
+
+
+@pytest.mark.parametrize("value", ["," * 20_000, "(" * 9000])
+def test_normalize_address_rejects_what_breaks_the_parser(value: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_address(value)
