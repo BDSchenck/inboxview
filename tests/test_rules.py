@@ -1,0 +1,357 @@
+"""What the rules decide about mail, and that every decision can show its words."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from inboxview.model import Conversation, Decision, Message, Span, validate_evidence
+from inboxview.rules import RulesBackend
+
+ME = "sam@paperworks.example"
+ALIAS = "sam.okafor@paperworks.example"
+NADIA = "nadia@reedprint.example"
+T0 = datetime(2026, 1, 12, 9, 0, tzinfo=timezone.utc)
+LONG = "This is a long paragraph about paper weights and finishes that goes on and on, "
+
+
+def msg(
+    id: str,
+    body: str = "",
+    sender: str = NADIA,
+    to: str = ME,
+    cc: str = "",
+    parent: str = "",
+    subject: str = "Re: Spring catalogue",
+    reply_to: str = "",
+    hours: int = 0,
+    quoted: str = "",
+    auto: str = "",
+    list_id: str = "",
+    precedence: str = "",
+) -> Message:
+    return Message(
+        id=id,
+        mid=f"h-{id}",
+        references=(f"h-{parent}",) if parent else (),
+        in_reply_to=(),
+        sent_at=T0 + timedelta(hours=hours),
+        from_header=f"Someone <{sender}>",
+        to_header=to,
+        cc_header=cc,
+        reply_to_header=reply_to,
+        sender=sender,
+        to=(to,) if to else (),
+        cc=(cc,) if cc else (),
+        reply_to=(reply_to,) if reply_to else (),
+        subject=subject,
+        auto_submitted=auto,
+        list_id=list_id,
+        precedence=precedence,
+        body=f"{body} {quoted}" if quoted else body,
+        authored=(Span(0, len(body)),) if body else (),
+    )
+
+
+def judge(*messages: Message, own: frozenset[str] = frozenset({ME, ALIAS})) -> Decision:
+    conversation = Conversation("c1", "a", "r", messages)
+    decision = RulesBackend().judge(conversation, own=own)
+    assert decision.actor == "rules" and decision.evidence
+    assert all(validate_evidence(conversation, e) for e in decision.evidence)
+    return decision
+
+
+def cited(decision: Decision) -> dict[str, str]:
+    return {e.rule: e.quote for e in decision.evidence}
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("Hi Sam. Can you approve the proof by Friday?", "approval"),
+        ("Please sign off on the attached quote.", "approval"),
+        ("We need your approval before we print.", "approval"),
+        ("Are you happy with the blue cover?", "approval"),
+        ("Shall we go ahead?", "approval"),
+        ("Which paper would you prefer?", "choice"),
+        ("Should we use the matt or the gloss?", "choice"),
+        ("Please choose a cover by noon.", "choice"),
+        ("It’s your call.", "choice"),
+    ],
+)
+def test_wanting_a_decision(body: str, reason: str) -> None:
+    decision = judge(msg("m1", body))
+    assert (decision.kind, decision.reason) == ("decide", reason)
+    assert cited(decision)["direct_to"] == ME
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("Did Omar approve the proof?", "question"),
+        ("What time is the delivery?", "question"),
+        ("How are you getting to Leeds?", "question"),
+        ("You don't want it?", "question"),
+        ("Hi Sam, how are you? Nadia", "question"),
+        ("Could you send the file over.", "question"),
+        ("Please confirm the delivery address.", "request"),
+        ("Let me know when the van leaves.", "request"),
+        ("I'm still waiting for your figures.", "request"),
+    ],
+)
+def test_wanting_an_answer(body: str, reason: str) -> None:
+    decision = judge(msg("m1", body))
+    assert (decision.kind, decision.reason) == ("reply", reason)
+    assert decision.protected == (reason == "question")
+    assert cited(decision)["direct_to"] == ME
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Thanks for approving the proof last week.",
+        "Please find attached the March price list.",
+        "The van left at nine. Let me know if you have any questions.",
+        "Hi Sam, how are you? The boxes arrived safely this morning.",
+        "We don't need your approval for this one.",
+        "Boxes are in the hall, please check them. No need to reply.",
+        "The page is at https://reedprint.example/?page=2 for now.",
+    ],
+)
+def test_not_an_ask(body: str) -> None:
+    decision = judge(msg("m1", body))
+    assert (decision.kind, decision.reason) == ("fyi", "informational")
+
+
+def test_saying_no_reply_is_needed_does_not_undo_a_question() -> None:
+    assert judge(msg("m1", "Is the van late? No need to reply.")).protected
+
+
+def test_the_quoted_words_are_the_sentence_that_asks() -> None:
+    ask = "Can you approve the proof?"
+    decision = judge(msg("m1", f"The blue came out well. {ask} Thanks, Nadia"))
+    assert decision.evidence[0].quote == ask
+
+
+def test_an_overlong_sentence_is_cut_around_its_question() -> None:
+    quote = judge(msg("m1", LONG * 8 + "so when is it due?")).evidence[0].quote
+    assert quote.endswith("when is it due?")
+    assert len(quote) < 300
+
+
+def test_either_own_address_counts_whatever_its_case() -> None:
+    decision = judge(msg("m1", "When is it due?", to=ALIAS.upper()))
+    assert (decision.kind, cited(decision)["direct_to"]) == ("reply", ALIAS.upper())
+
+
+def test_a_copy_or_someone_elses_question_is_not_an_ask() -> None:
+    assert judge(msg("m1", "When is it due?", to="omar@x.example", cc=ME)).kind == "fyi"
+    assert judge(msg("m1", "When is it due?", sender=ME, to=NADIA)).kind == "fyi"
+
+
+def test_quoted_words_never_ask() -> None:
+    decision = judge(msg("m1", "Passing this along.", quoted="> Can you approve it?"))
+    assert (decision.kind, decision.evidence[0].quote) == ("fyi", "Passing this along.")
+
+
+def test_a_match_never_bridges_two_authored_spans() -> None:
+    body = "Could [quoted] you approve it"
+    message = replace(msg("m1"), body=body, authored=(Span(0, 5), Span(15, len(body))))
+    assert judge(message).kind == "fyi"
+
+
+def test_a_fresh_subject_can_ask_but_an_inherited_one_cannot() -> None:
+    assert judge(msg("m1", subject="Can you approve the proof?")).evidence[0].field == "subject"
+    assert judge(msg("m1", subject="Fwd: Can you approve the proof?")).kind == "fyi"
+
+
+# Answers
+
+
+def test_the_users_reply_on_the_branch_answers_it() -> None:
+    decision = judge(msg("m1", "When is it due?"), msg("m2", "Friday.", ME, NADIA, parent="m1"))
+    assert (decision.kind, decision.reason, decision.protected) == ("fyi", "answered", False)
+    assert cited(decision) == {"answered_request": "When is it due?", "own_reply": ME}
+
+
+def test_an_answer_further_down_the_branch_counts() -> None:
+    decision = judge(
+        msg("m1", "When is it due?"),
+        msg("m2", "Adding that it is for Omar.", parent="m1"),
+        msg("m3", "Friday.", ME, NADIA, parent="m2"),
+    )
+    assert decision.reason == "answered"
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        msg("m2", "Friday.", ME, NADIA),
+        msg("m2", "What do I tell Nadia?", ME, "omar@paperworks.example", parent="m1"),
+        msg("m2", "I am away.", ME, NADIA, parent="m1", auto="auto-replied"),
+        msg("m2", "Friday.", ME, NADIA, parent="m1", reply_to="sam@elsewhere.example"),
+        msg("m2", "Thanks.", "omar@x.example", NADIA, parent="m1"),
+        msg("m2", "The boxes arrived.", parent="m1"),
+    ],
+    ids=["no branch", "to a colleague", "auto-reply", "spoofed", "another person", "later fyi"],
+)
+def test_nothing_else_answers_it(later: Message) -> None:
+    decision = judge(msg("m1", "When is it due?"), later)
+    assert (decision.kind, decision.reason, decision.protected) == ("reply", "question", True)
+
+
+def test_an_answer_on_one_branch_leaves_its_sibling_waiting() -> None:
+    decision = judge(
+        msg("m0", "Proofs attached."),
+        msg("m1", "When is it due?", parent="m0", hours=1),
+        msg("m2", "Where should it go?", parent="m0", hours=2),
+        msg("m3", "Friday.", ME, NADIA, parent="m1", hours=3),
+    )
+    assert (decision.kind, decision.evidence[0].message_id) == ("reply", "m2")
+
+
+def test_a_question_asked_after_the_answer_waits() -> None:
+    decision = judge(
+        msg("m1", "When is it due?"),
+        msg("m2", "Friday.", ME, NADIA, parent="m1", hours=1),
+        msg("m3", "Morning or afternoon?", parent="m2", hours=2),
+    )
+    assert (decision.kind, decision.evidence[0].message_id) == ("reply", "m3")
+
+
+def test_an_ambiguous_message_id_is_not_taken_as_answered() -> None:
+    twin = replace(msg("m1b", "Proof two."), mid="h-m1")
+    reply = msg("m2", "Friday.", ME, NADIA, parent="m1")
+    assert judge(msg("m1", "When is it due?"), twin, reply).kind == "reply"
+
+
+def test_deciding_comes_before_older_replying_and_keeps_the_question_protected() -> None:
+    decision = judge(
+        msg("m1", "When is it due?", hours=0), msg("m2", "Please approve it.", hours=5)
+    )
+    assert (decision.kind, decision.reason, decision.protected) == ("decide", "approval", True)
+    assert [e.message_id for e in decision.evidence if e.rule != "direct_to"] == ["m2", "m1"]
+
+
+def test_the_oldest_ask_wins_then_the_message_id_and_unknown_dates_come_last() -> None:
+    def winner(*messages: Message) -> str:
+        return judge(*messages).evidence[0].message_id
+
+    late, early = msg("m1", "When?", hours=5), msg("m2", "Where?", hours=1)
+    assert winner(late, early) == "m2"
+    assert winner(replace(early, sent_at=None), late) == "m1"
+    assert winner(msg("m4", "When?"), msg("m3", "Where?")) == "m3"
+
+
+# Cleared
+
+
+@pytest.mark.parametrize(
+    ("message", "reason", "quote"),
+    [
+        (msg("m1", "Can you approve?", auto="auto-generated"), "automatic", "auto-generated"),
+        (msg("m1", "Out of office.", precedence="auto_reply"), "automatic", "auto_reply"),
+        (msg("m1", "News.", list_id="<n.example>"), "bulk", "<n.example>"),
+        (msg("m1", "News.", precedence="bulk"), "bulk", "bulk"),
+        (msg("m1", "Paid.", "noreply@shop.example", subject="Your receipt"), "receipt", "receipt"),
+        (
+            msg("m1", "Ready to save?", "noreply@shop.example", list_id="<s.example>"),
+            "bulk",
+            "<s.example>",
+        ),
+    ],
+)
+def test_noise(message: Message, reason: str, quote: str) -> None:
+    decision = judge(message)
+    assert (decision.kind, decision.reason) == ("noise", reason)
+    assert decision.evidence[0].quote.lower().endswith(quote)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        msg("m1", "When is it due?", list_id="<team.example>"),
+        msg("m1", "When is it due?", precedence="bulk"),
+        msg("m1", "When is it due?", "noreply@reedprint.example"),
+        msg("m1", "When is it due?", auto="no"),
+    ],
+)
+def test_one_bulk_signal_never_clears_a_direct_question(message: Message) -> None:
+    assert judge(message).kind == "reply"
+
+
+def test_a_receipt_needs_both_the_subject_and_the_sender() -> None:
+    assert judge(msg("m1", "Paid.", subject="Your receipt")).kind == "fyi"
+    assert judge(msg("m1", "Paid.", "noreply@shop.example")).kind == "fyi"
+
+
+def test_bulk_is_judged_on_the_latest_outside_message() -> None:
+    decision = judge(
+        msg("m1", "News.", list_id="<n.example>"), msg("m2", "Boxes arrived.", parent="m1")
+    )
+    assert decision.reason == "informational"
+
+
+def test_mail_with_nothing_to_read_cites_what_there_is() -> None:
+    decision = judge(msg("m1", subject="Spring"))
+    assert (decision.kind, decision.reason) == ("fyi", "insufficient_context")
+    assert decision.evidence[0].quote == "Spring"
+    assert judge(msg("m1", subject="")).evidence[0].field == "from_header"
+
+
+# Suspicion
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "paperworxs.example",
+        "papreworks.example",
+        "paperwworks.example",
+        "paperwoks.example",
+        "mail.paperwoks.example",
+    ],
+)
+def test_one_slip_from_our_domain_is_suspicious(domain: str) -> None:
+    decision = judge(msg("m1", "Boxes arrived.", f"omar@{domain}"))
+    assert decision.suspicious
+    assert cited(decision)["lookalike_domain"] == f"omar@{domain}"
+
+
+@pytest.mark.parametrize("theirs", ["rnillpaper.example", "mi11paper.example"])
+def test_characters_that_look_alike_are_suspicious(theirs: str) -> None:
+    own = frozenset({"sam@millpaper.example"})
+    message = msg("m1", "Boxes arrived.", f"omar@{theirs}", to="sam@millpaper.example")
+    assert judge(message, own=own).suspicious
+
+
+@pytest.mark.parametrize(
+    "sender",
+    ["omar@paperworks.example", "omar@uk.paperworks.example", "omar@paperwalks.example", NADIA],
+)
+def test_ordinary_senders_are_not_suspicious(sender: str) -> None:
+    assert not judge(msg("m1", "Boxes arrived.", sender)).suspicious
+
+
+def test_an_own_domain_sender_with_replies_going_elsewhere_is_suspicious() -> None:
+    omar = "omar@paperworks.example"
+    decision = judge(msg("m1", "Boxes arrived.", omar, reply_to="omar@elsewhere.example"))
+    assert decision.suspicious
+    assert cited(decision)["suspect_reply_to"] == "omar@elsewhere.example"
+    assert not judge(msg("m1", "Boxes.", omar, reply_to="desk@paperworks.example")).suspicious
+    assert not judge(msg("m1", "Boxes.", NADIA, reply_to="n@elsewhere.example")).suspicious
+
+
+def test_a_public_mail_domain_is_nobodys_company() -> None:
+    own = frozenset({"sam@gmail.com"})
+    assert not judge(msg("m1", "Hello there.", "omar@mail.com"), own=own).suspicious
+    friend = msg("m1", "Hello there.", "omar@gmail.com", reply_to="omar@x.example")
+    assert not judge(friend, own=own).suspicious
+
+
+def test_suspicion_stays_beside_a_protected_question() -> None:
+    decision = judge(msg("m1", "Can you approve this payment?", "omar@paperwoks.example"))
+    assert (decision.kind, decision.suspicious, decision.protected) == ("decide", True, True)
+    assert list(cited(decision)) == ["approval", "direct_to", "lookalike_domain"]
