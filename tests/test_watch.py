@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from inboxview import cli, watch
+from inboxview import cli, keys, watch
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_demo, materialize_dev
+from inboxview.keys import MODES_OFF, MODES_ON
 from inboxview.model import WAITING, Snapshot
 from inboxview.render import reading_order, render_layout
 from inboxview.watch import Shown, View, draw_readout, press, run_watch, signature
@@ -237,3 +238,202 @@ def test_watch_goes_with_nothing_else(more: tuple[str, ...], capsys: Any) -> Non
 def test_watch_needs_a_terminal(capsys: Any, tmp_path: Path) -> None:
     assert cli.main(["--watch", "--mailbox", str(tmp_path), "--me", "a@b.example"]) == 2
     assert "interactive terminal" in capsys.readouterr().err
+
+
+class Tty(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class Job:
+    """A pretend POSIX job. What happens to the terminal and the process lands in one stream, in order."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.out = Tty()
+        self.console = Console(
+            file=self.out, width=77, height=30, force_terminal=True, legacy_windows=False
+        )
+        self.front, self.handlers = True, {}
+        self.steps: list[Callable[[], object]] = []
+        self.on_stopped: Callable[[], object] = lambda: None
+        monkeypatch.setattr(keys, "input_is_terminal", lambda: True)
+        monkeypatch.setattr(keys.sys, "stdin", Tty())
+        monkeypatch.setattr(keys, "_foreground", lambda stream: self.front)
+        monkeypatch.setattr(keys, "_read_mode", lambda: "before")
+        monkeypatch.setattr(keys, "_set_mode", lambda mode: self.out.write("<restored>"))
+        monkeypatch.setattr(keys, "_set_raw", lambda baseline: self.out.write("<raw>"))
+        monkeypatch.setattr(keys, "_read_available", self.read)
+        monkeypatch.setattr(keys, "_stop_process", self.stopped)
+        # No real handler is installed: the test sends the signals itself.
+        monkeypatch.setattr(keys.signal, "signal", self.handlers.__setitem__)
+        for number, name in enumerate(("SIGTSTP", "SIGCONT"), 1000):
+            monkeypatch.setattr(keys.signal, name, number, raising=False)
+        monkeypatch.setattr(keys.sys, "platform", "linux")
+
+    def read(self) -> str:
+        time.sleep(0.02)
+        if not self.steps:
+            return "q"
+        self.steps.pop(0)()
+        return ""
+
+    def stopped(self) -> None:
+        self.out.write("<stopped>")
+        self.on_stopped()
+
+    def send(self, name: str) -> None:
+        self.handlers[getattr(keys.signal, name)](0, None)
+
+    def wait(self, seconds: float = 0.1) -> Callable[[], None]:
+        return lambda: time.sleep(seconds)
+
+    def run(self) -> str:
+        assert run_watch(self.console, lambda: Shown(SNAPSHOT), interval=60.0) == 0
+        return self.out.getvalue()
+
+
+def in_order(text: str, *parts: str) -> None:
+    at = 0
+    for part in parts:
+        found = text.find(part, at)
+        assert found >= 0, f"{part!r} is missing or too early"
+        at = found + len(part)
+
+
+ALT_ON, ALT_OFF, CURSOR_ON, CURSOR_OFF = "\x1b[?1049h", "\x1b[?1049l", "\x1b[?25h", "\x1b[?25l"
+
+
+def test_ctrl_z_leaves_everything_before_stopping_and_draws_again_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Job(monkeypatch)
+    job.steps = [job.wait(), lambda: None, lambda: job.send("SIGTSTP"), lambda: None]
+    out = job.run()
+    before, _, after = out.partition("<stopped>")
+    in_order(before, "<raw>", MODES_ON, ALT_ON, CURSOR_OFF, "NEEDS YOU")
+    left = before[before.rindex("NEEDS YOU") :]
+    assert all(x in left for x in (ALT_OFF, CURSOR_ON))
+    in_order(left, ALT_OFF, MODES_OFF, "<restored>")
+    in_order(left, CURSOR_ON, MODES_OFF)
+    in_order(after, "<raw>", MODES_ON, ALT_ON, CURSOR_OFF, "NEEDS YOU", ALT_OFF, "<restored>")
+
+
+def test_continued_in_the_background_it_waits_for_the_foreground(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Job(monkeypatch)
+    polls = 0
+
+    def stopped() -> None:
+        job.front = False
+
+    real_sleep = time.sleep
+
+    def sleep(seconds: float) -> None:
+        nonlocal polls
+        if not job.front:
+            polls += 1
+            assert job.out.getvalue().endswith("<stopped>"), "a background job drew or set modes"
+            job.front = polls > 5
+        real_sleep(seconds)
+
+    job.on_stopped = stopped
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    job.steps = [job.wait(), lambda: job.send("SIGTSTP"), lambda: None]
+    after = job.run().partition("<stopped>")[2]
+    assert polls > 5
+    in_order(after, "<raw>", ALT_ON, "NEEDS YOU")
+
+
+def test_stopped_without_warning_it_enters_the_screen_and_mode_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Job(monkeypatch)
+    job.steps = [
+        job.wait(),
+        lambda: job.out.write("<killed and continued>"),
+        lambda: job.send("SIGCONT"),
+        lambda: None,
+    ]
+    after = job.run().partition("<killed and continued>")[2]
+    in_order(after, "<raw>", MODES_ON, ALT_ON, "NEEDS YOU")
+
+
+def test_killed_and_continued_in_the_background_it_touches_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Job(monkeypatch)
+    job.steps = [job.wait()]
+    polls = 0
+    real_sleep = time.sleep
+
+    def continued() -> None:
+        job.send("SIGCONT")
+        job.front = False
+        job.out.write("<bg>")
+
+    def sleep(seconds: float) -> None:
+        nonlocal polls
+        if not job.front:
+            polls += 1
+            if polls > 1:  # the first is the one that ran continued()
+                assert job.out.getvalue().endswith("<bg>"), "a background job touched the terminal"
+            job.front = polls > 5
+        real_sleep(seconds)
+
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    job.steps += [continued, lambda: None]
+    in_order(job.run().partition("<bg>")[2], "<raw>", ALT_ON, "NEEDS YOU")
+
+
+def test_sigterm_leaves_the_screen_and_then_the_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = Job(monkeypatch)
+    job.steps = [job.wait(), lambda: job.send("SIGTERM")]
+    with pytest.raises(SystemExit):
+        job.run()
+    out = job.out.getvalue()
+    in_order(out[out.rindex("NEEDS YOU") :], ALT_OFF, MODES_OFF, "<restored>")
+    assert out.rindex(CURSOR_ON) < out.rindex("<restored>")
+
+
+def test_sigterm_is_handled_before_the_screen_is_entered(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = Job(monkeypatch)
+    start = watch._Screen.start
+
+    def noted(self: Any) -> None:
+        assert keys.signal.SIGTERM in job.handlers
+        start(self)
+
+    monkeypatch.setattr(watch._Screen, "start", noted)
+    assert ALT_ON in job.run()
+
+
+def test_an_interrupt_while_entering_the_screen_is_undone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Job(monkeypatch)
+    start = watch.Live.start
+
+    def interrupted(self: Any, refresh: bool = False) -> None:
+        start(self, refresh)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(watch.Live, "start", interrupted)
+    in_order(job.run(), ALT_ON, ALT_OFF, MODES_OFF, "<restored>")
+
+
+@pytest.mark.parametrize("stdin", [True, False])
+def test_a_background_start_is_refused_before_the_terminal_is_touched(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, stdin: bool
+) -> None:
+    job = Job(monkeypatch)
+    job.front = False
+    monkeypatch.setattr(keys, "input_is_terminal", lambda: stdin)  # or stdin from /dev/null
+
+    def started(seconds: float) -> None:
+        raise AssertionError("it started in the background")
+
+    monkeypatch.setattr(watch.time, "sleep", started)
+    assert run_watch(job.console, lambda: Shown(SNAPSHOT)) == 2
+    assert job.out.getvalue() == "" and not job.handlers
+    assert "foreground" in capsys.readouterr().err

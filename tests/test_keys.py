@@ -61,7 +61,7 @@ def modes(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     """A pretend terminal: the modes it was put in, in order."""
     changes: list[Any] = []
     monkeypatch.setattr(keys, "input_is_terminal", lambda: True)
-    monkeypatch.setattr(keys, "_foreground", lambda: True)
+    monkeypatch.setattr(keys, "_foreground", lambda stream: True)
     monkeypatch.setattr(keys, "_read_mode", lambda: "before")
     monkeypatch.setattr(keys, "_set_mode", changes.append)
     monkeypatch.setattr(keys, "_set_raw", lambda baseline: changes.append("raw"))

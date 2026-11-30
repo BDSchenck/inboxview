@@ -7,9 +7,11 @@ read on a background thread, so a slow disk never holds up a key or Ctrl+C.
 from __future__ import annotations
 
 import io
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -132,6 +134,39 @@ class _Reading:
             self.done.set()
 
 
+class _Screen:
+    """The alternate screen. A Live cannot be reused once stopped, so each start has a new one."""
+
+    def __init__(self, console: Console) -> None:
+        self._console = console
+        self._live: Live | None = None
+        self.stale = True  # nothing has been drawn since it was entered
+
+    def start(self) -> None:
+        self.stale = True
+        # Kept before it is started, so an interrupt on the way in is undone too.
+        self._live = Live(console=self._console, screen=True, auto_refresh=False, transient=True)
+        self._live.start()
+
+    def stop(self) -> None:
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+
+    def update(self, what: RenderableType) -> None:
+        if self._live is not None:
+            self._live.update(what, refresh=True)
+            self.stale = False
+
+
+@contextmanager
+def _left(screen: _Screen) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        screen.stop()
+
+
 def run_watch(
     console: Console,
     look: Callable[[], Shown],
@@ -145,12 +180,16 @@ def run_watch(
     view = View()
     shown: Shown | None = None
     size = (0, 0)
+    keys = reader(console.file)
+    if not keys.foreground:
+        print("inboxview: --watch needs the foreground; bring it there first.", file=sys.stderr)
+        return 2
+    keys.screen = screen = _Screen(console)
     try:
-        with (
-            Live(console=console, screen=True, auto_refresh=False, transient=True) as live,
-            reader(console.file) as keys,
-        ):
-            live.update(Text("inboxview  ·  reading…", style="dim"), refresh=True)
+        # The keys come first: their signal handlers must be there before the screen is.
+        with keys, _left(screen):
+            screen.start()
+            screen.update(Text("inboxview  ·  reading…", style="dim"))
             seen, reading = changed(), _Reading(look)
             started = checked = time.monotonic()
             while True:
@@ -183,12 +222,13 @@ def run_watch(
                     view.selected, view.opened = None, False  # it has left the mailbox
                 current = (console.width, console.height)
                 # A background job must not draw over the shell; it catches up in front.
-                if keys.foreground and (redraw or current != size):
+                if keys.foreground and (redraw or screen.stale or current != size):
                     if shown is not None:
-                        live.update(draw(shown, view, *current), refresh=True)
+                        screen.update(draw(shown, view, *current))
                         size = current
-                    elif view.hint:
-                        live.update(Text(view.hint), refresh=True)
+                    else:
+                        waiting = view.hint or "inboxview  ·  reading…"
+                        screen.update(Text(waiting, style="" if view.hint else "dim"))
                 time.sleep(0.03)
     except KeyboardInterrupt:
         pass

@@ -6,7 +6,9 @@ The terminal delivers keys one at a time as VT sequences: on Windows through the
 and ``msvcrt``, elsewhere through ``termios`` cbreak mode and ``select``. Ctrl+C still interrupts.
 Bracketed paste is on, so pasted text is never a command. The mode the terminal had before is read
 once and is what is restored: on exit, on any error, on SIGTERM and around Ctrl+Z.
-The POSIX branches have not been run.
+Ctrl+Z is only noted by its handler; the next poll leaves the screen, restores the mode and then stops,
+so a drawing is never cut in half. The POSIX branches, and job control above all, have only been run
+with fakes: a run on a real POSIX terminal is still needed.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import signal
 import sys
 import threading
 import time
-from typing import IO, Any, Literal, get_args
+from typing import IO, Any, Literal, Protocol, get_args
 
 Key = Literal["up", "down", "enter", "escape", "quit"]
 
@@ -104,6 +106,14 @@ def input_is_terminal() -> bool:
         return False
 
 
+class Screen(Protocol):
+    """What draws on the terminal, and must leave it before the process stops."""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
 class KeyReader:
     """Keys from the terminal while it is entered. ``active`` is False when there are none to read."""
 
@@ -114,6 +124,9 @@ class KeyReader:
         self._baseline: Any = None  # the mode before the readout started; read exactly once
         self._paused = False  # in the background, or stopped by Ctrl+Z
         self._signals: dict[int, Any] = {}
+        self.screen: Screen | None = None
+        self._stop_wanted = False  # Ctrl+Z was pressed
+        self._continued = False  # something stopped this process, and it runs again
 
     def __enter__(self) -> KeyReader:
         try:
@@ -136,13 +149,21 @@ class KeyReader:
     @property
     def foreground(self) -> bool:
         """Whether this process may draw on the terminal (not as a background job)."""
-        return not input_is_terminal() or _foreground()
+        stream = sys.stdin if input_is_terminal() else self.stream
+        try:
+            return not stream.isatty() or _foreground(stream)
+        except (AttributeError, ValueError, OSError):
+            return True
 
     def poll(self) -> list[Key]:
         """Every key that has arrived; never blocks."""
-        if self._paused and not self.active:
-            self._start()
-        if not self.active:
+        if self._stop_wanted:
+            self._suspend()
+        if self._continued:  # stopped without warning: the mode and the screen may have changed
+            self._continued, self._paused = False, True
+        if self._paused and self.foreground:
+            self._resume()
+        if self._paused or not self.active:  # in the background, even reading would stop us
             return []
         try:
             data = _read_available()
@@ -153,7 +174,7 @@ class KeyReader:
     def _start(self) -> None:
         if self.active or not input_is_terminal():
             return
-        if not _foreground():
+        if not self.foreground:
             self._paused = True  # poll tries again
             return
         try:
@@ -192,6 +213,25 @@ class KeyReader:
                 except _RAW_ERRORS:
                     continue
 
+    def _suspend(self) -> None:
+        """Hand the terminal back, then stop; returns once continued, maybe in the background."""
+        self._stop_wanted, self._paused = False, True
+        try:
+            if self.screen is not None:
+                self.screen.stop()  # normal screen and cursor
+        finally:
+            self._stop()  # bracketed paste and input mode
+        _stop_process()
+        self._continued = False  # the caller resumes
+
+    def _resume(self) -> None:
+        if self.screen is not None:
+            self.screen.stop()  # nothing to do unless stopped without warning
+        self.active = self._paused = False
+        self._start()
+        if self.screen is not None and not self._paused:
+            self.screen.start()
+
     def _install_signals(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
@@ -203,17 +243,10 @@ class KeyReader:
         if sys.platform != "win32":
 
             def on_stop(signum: int, frame: Any) -> None:
-                self._paused = self._paused or self.active
-                self._stop()
-                signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-                os.kill(os.getpid(), signal.SIGTSTP)  # really stop, with the terminal restored
+                self._stop_wanted = True
 
             def on_continue(signum: int, frame: Any) -> None:
-                signal.signal(signal.SIGTSTP, on_stop)
-                if self.active:  # stopped without warning: its mode may have changed
-                    self.active, self._paused = False, True
-                if self._paused:
-                    self._start()
+                self._continued = True
 
             wanted[signal.SIGTSTP] = on_stop
             wanted[signal.SIGCONT] = on_continue
@@ -252,8 +285,11 @@ if sys.platform == "win32":
     def _console_input() -> Any:
         return _kernel32.GetStdHandle(wintypes.DWORD(-10 & 0xFFFFFFFF))  # STD_INPUT_HANDLE
 
-    def _foreground() -> bool:
+    def _foreground(stream: Any) -> bool:
         return True
+
+    def _stop_process() -> None:
+        """There is no Ctrl+Z to obey here."""
 
     def _read_mode() -> Any:
         mode = wintypes.DWORD()
@@ -281,10 +317,18 @@ else:
 
     _RAW_ERRORS = (OSError, ValueError, AttributeError, termios.error)
 
-    def _foreground() -> bool:
+    def _stop_process() -> None:
+        """Really stop, as the shell expects; returns when continued."""
+        handler = signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        try:
+            os.kill(os.getpid(), signal.SIGTSTP)
+        finally:
+            signal.signal(signal.SIGTSTP, handler)
+
+    def _foreground(stream: Any) -> bool:
         """Whether this process may touch the terminal; a background job would be stopped."""
         try:
-            return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+            return os.tcgetpgrp(stream.fileno()) == os.getpgrp()
         except (OSError, ValueError, AttributeError):
             return False
 
