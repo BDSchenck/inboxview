@@ -2,30 +2,59 @@
 
 Adapted and simplified from agentview's manager.py (MIT, Copyright (c) 2026 Bryson Schenck).
 
-The session runs in the mailbox's parent folder with INBOXMANAGER.md appended to its system prompt.
-It reads mail that other people wrote, so it has one tool and no MCP, and only inboxview's reading
-commands are allowed in advance: Claude Code asks the owner about everything else. Every process
-starts from an argument list. Windows runs a ``.cmd`` wrapper through cmd.exe even so, so a command
-with anything in it that cmd.exe would interpret is refused. The tmux branch has not been run.
+The session gets an empty folder of its own, no settings, hooks, MCP servers or memory of the owner's
+or of any project, and a mailbox that INBOXVIEW_LOCKED keeps its commands from exchanging for
+another. It reads mail that other people wrote, so only ``inboxview list`` and ``inboxview explain
+LETTER`` are allowed in advance. Those are exact commands: a rule ending in a wildcard would also
+admit any option added after it. Claude Code decides the rest. It runs a few read-only shell commands
+without asking whatever is set here, and settings managed by an organisation still apply. Every
+process starts from an argument list. Windows runs a ``.cmd`` wrapper through cmd.exe even so, so a
+command with anything in it that cmd.exe would interpret is refused. The tmux branch has not been
+run.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from importlib.resources import as_file, files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from inboxview import claude as claude_module
+from inboxview.claude import find_claude
 from inboxview.render import safe
 
 UNAVAILABLE = 3
 NAME = "inboxmanager"
-ALLOWED = ("Bash(inboxview --json)", "Bash(inboxview explain:*)")
+# Every letter up to zz, spelled out. A conversation past those is asked about.
+_ONE = "abcdefghijklmnopqrstuvwxyz"
+LETTERS = (*_ONE, *(first + second for first in _ONE for second in _ONE))
+ALLOWED = ("Bash(inboxview list)", *(f"Bash(inboxview explain {each})" for each in LETTERS))
+SETTINGS: dict[str, object] = {
+    "permissions": {
+        "allow": list(ALLOWED),
+        "defaultMode": "default",
+        "disableBypassPermissionsMode": "disable",
+    },
+    "disableAllHooks": True,
+    "autoMemoryEnabled": False,
+}
+# Memory files are also looked for in every folder above the one a session starts in.
+ISOLATED = {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+}
+NOTICE = (
+    "Claude sees what this session reads: `inboxview explain` gives it the message bodies of one "
+    "conversation, and `inboxview list` the headers of all of them."
+)
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=@]+")
@@ -39,35 +68,70 @@ def view_command(python: str, mailbox: Path, me: Sequence[str], state: Path) -> 
     return [*command, "--state-dir", str(state)]
 
 
-def claude_command(claude: str, brief: Path) -> list[str]:
+def claude_command(claude: str, brief: Path, settings: Path) -> list[str]:
     return [
         claude,
         *("-n", NAME),
-        *("--setting-sources", "project", "--strict-mcp-config"),
+        *("--setting-sources", "", "--strict-mcp-config"),
+        *("--settings", str(settings)),
         *("--permission-mode", "default"),
         *("--tools", "Bash"),
-        *("--allowedTools", *ALLOWED),
         *("--append-system-prompt-file", str(brief)),
     ]
+
+
+def child_env(base: Mapping[str, str]) -> dict[str, str]:
+    """``inboxview.claude.child_env``, looked up when used; without it nothing starts."""
+    stripped: dict[str, str] = vars(claude_module)["child_env"](dict(base))
+    return stripped
 
 
 def environment(
     env: Mapping[str, str], mailbox: Path, me: Sequence[str], state: Path
 ) -> dict[str, str]:
-    """What lets the session run ``inboxview explain c`` and nothing longer."""
+    """What the session has, and so every command that it runs.
+
+    The same stripping as for a single question: no API keys, other providers, gateways or
+    telemetry, so mail goes to Claude under the owner's own sign-in and nowhere else. What that
+    sign-in needs is kept: the home folder, CLAUDE_CONFIG_DIR, and CLAUDE_CODE_OAUTH_TOKEN where
+    that is how they signed in. Without it Claude Code could not start on their account. The rest
+    of the environment stays for PATH, the locale and the terminal. Ours is added last.
+    """
     ours = {
         "INBOXVIEW_MAILBOX": str(mailbox),
         "INBOXVIEW_ME": ",".join(me),
         "INBOXVIEW_STATE_DIR": str(state),
+        "INBOXVIEW_LOCKED": "1",
     }
-    return {**env, **ours}
+    return {**child_env(env), **ISOLATED, **ours}
+
+
+def find_program(name: str, env: Mapping[str, str]) -> str | None:
+    """An absolute path from PATH, by the rule find_claude has: never the current folder's."""
+    windows = os.name == "nt"
+    names = [name + x for x in (".com", ".exe", ".bat", ".cmd")] if windows else [name]
+    for entry in env.get("PATH", "").split(os.pathsep):
+        folder = Path(entry.strip('"') if windows else entry)
+        if not folder.is_absolute() or _is_current(folder):
+            continue
+        for path in (str(folder / each) for each in names):
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def _is_current(folder: Path) -> bool:
+    try:
+        return os.path.samefile(folder, os.curdir)
+    except (OSError, ValueError):
+        return False  # an entry that does not exist, or no current folder
 
 
 def split_commands(
     env: Mapping[str, str], folder: Path, view: Sequence[str]
 ) -> tuple[str, list[list[str]]] | None:
     """How to open ``view`` in the right half here, as (terminal name, commands)."""
-    tmux, wt = shutil.which("tmux"), shutil.which("wt")
+    tmux, wt = find_program("tmux", env), find_program("wt", env)
     if env.get("TMUX") and tmux:
         pane = [tmux, "split-window", "-h", "-d", "-l", "50%", "-c", str(folder)]
         return "tmux", [[*pane, shlex.join(view)]]
@@ -104,29 +168,41 @@ def launch(
     """Open the readout, run Claude Code here until it ends, and return its exit code."""
     if not mailbox.is_dir():
         return _fail("that mailbox is not a folder", 1)
-    claude = shutil.which("claude")
+    claude = find_claude()
     if claude is None:
-        return _fail("the claude command was not found; install Claude Code first", UNAVAILABLE)
-    if shutil.which("inboxview") is None:
-        return _fail("the inboxview command is not on PATH, and the session needs it", UNAVAILABLE)
-    # Given absolutely, so that nothing in the folder it starts in can stand in for it.
-    claude = os.path.abspath(claude)
-    with as_file(files("inboxview") / "INBOXMANAGER.md") as brief:
-        command = claude_command(claude, brief)
+        return _fail(
+            "the claude command is not on PATH; Claude Code has to be installed", UNAVAILABLE
+        )
+    if find_program("inboxview", env) is None:
+        return _fail(
+            "the inboxview command is not on PATH, where the session looks for it", UNAVAILABLE
+        )
+    session = environment(env, mailbox, me, state)  # before anything is opened
+    with (
+        as_file(files("inboxview") / "INBOXMANAGER.md") as brief,
+        _folder("inboxmanager-") as empty,
+        _folder("inboxmanager-settings-") as apart,
+    ):
+        settings = Path(apart, "settings.json")
+        settings.write_text(json.dumps(SETTINGS), encoding="utf-8")
+        command = claude_command(claude, brief, settings)
         if batch_file_unsafe(command):
             return _fail(
-                "claude is a batch file, and a path here has characters cmd.exe would interpret",
+                "claude is a batch file here, and a path it needs has a character special to cmd.exe",
                 UNAVAILABLE,
             )
         _open_view(view_command(sys.executable, mailbox, me, state), split, env)
-        print(f"Starting {NAME} here.", flush=True)
+        print(NOTICE)
+        print(f"{NAME} opens in this terminal now.", flush=True)
         try:
-            process = subprocess.Popen(
-                command, cwd=mailbox.parent, env=environment(env, mailbox, me, state)
-            )
+            process = subprocess.Popen(command, cwd=empty, env=session)
         except OSError:
             return _fail("Claude Code could not be started", UNAVAILABLE)
         return _wait(process)
+
+
+def _folder(prefix: str) -> TemporaryDirectory[str]:
+    return TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True)
 
 
 def _fail(message: str, code: int) -> int:
@@ -157,7 +233,7 @@ def _open_view(view: list[str], split: bool, env: Mapping[str, str]) -> None:
         except (OSError, subprocess.SubprocessError):
             pass
         if not opened:
-            print(f"inboxview manager: could not open a {terminal} pane.")
+            print(f"inboxview manager: no {terminal} pane could be opened.")
     if not opened:
-        print("For the readout, open another terminal and run:")
+        print("To see the readout, run this in a second terminal:")
         print("  " + safe(display_command(["inboxview", *view[3:]])))
