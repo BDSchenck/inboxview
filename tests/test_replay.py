@@ -169,6 +169,26 @@ def test_eval_stops_at_a_usage_limit_and_counts_the_rest_as_fallbacks(
     out = run(Fake(stop_after=3), "eval", "--backend", "claude")[1]
     assert count(out, "calls") == 4 and count(out, "fallbacks") >= total - 3
     assert "stopped: usage limit reached" in out
+    top = " ".join(line.removeprefix("! ") for line in out.split("inboxview eval")[0].splitlines())
+    assert f"claude stopped early: usage limit reached. The remaining {total - 3} of {total}" in top
+    by_rules = count(out, "fallbacks")
+    assert "were scored with the rules' answers" in top
+    assert f"{total - by_rules} threads by claude, {by_rules} by the rules" in top
+    assert f"({total - 3} not answered before the stop, {by_rules - total + 3} refused" in top
+
+
+def test_a_mixed_result_is_split_by_who_answered(run: Any, tmp_path: Path) -> None:
+    total = threads(tmp_path)
+
+    class Mixed(Fake):
+        def raw(self, system: str, schema: str, prompt: str) -> dict[str, Any]:
+            answer = super().raw(system, schema, prompt)
+            return {**answer, "quote": "words nobody wrote"} if self.calls == 2 else answer
+
+    out = run(Mixed(stop_after=3), "eval", "--backend", "claude")[1]
+    assert f"! 2 threads by claude, {total - 2} by the rules" in out
+    assert f"({total - 3} not answered before the stop, 1 refused or failed)" in out
+    assert "stopped early" not in run(Fake(), "eval", "--backend", "claude")[1]
 
 
 def test_replaying_a_recorded_eval_gives_the_same_report(run: Any, tmp_path: Path) -> None:
@@ -189,6 +209,8 @@ def test_a_replay_miss_is_a_failure_and_not_a_fallback(run: Any, tmp_path: Path)
     assert code == 0 and count(out, "replay misses") == total and count(out, "fallbacks") == 0
     assert missing(out) == total and "0.00 (0/" in out.split("class accuracy")[1].splitlines()[0]
     assert out.count("got missing") == total
+    assert out.count("    no answer to score: not recorded in the replay\n") == total
+    assert "not grouped" not in out and "was not read" not in out
 
 
 def test_one_miss_among_recorded_answers_fails_one_thread(run: Any, tmp_path: Path) -> None:

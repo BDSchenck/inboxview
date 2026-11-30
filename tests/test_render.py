@@ -351,4 +351,4 @@ def test_explanation_names_the_users_call_and_keeps_the_rules_view() -> None:
     assert "fyi, because you marked it done" in text
     assert "The rules say decide, because Nadia Osei asks for a decision" in text
     assert "Protected" in text and "Suspicious" not in text
-    assert "Suspicious" in explain(ENTRIES[3])
+    assert "Suspicious: it could be posing as something it is not." in explain(ENTRIES[3])

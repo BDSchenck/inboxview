@@ -168,6 +168,7 @@ def _evaluate(backend: ModelBackend) -> str:
     entries = result.snapshot.entries
     # An unrecorded answer is no answer: its thread is scored as missing, not as the rules' call.
     scored = [e for e in entries if e.conversation.revision not in result.missed]
+    missed = [e for e in entries if e.conversation.revision in result.missed]
     # Evaluation has no user calls, so whatever is not Claude's is the rules' standing in.
     fallbacks = sum(e.decision.actor != "claude" for e in scored)
     lines = [
@@ -177,7 +178,18 @@ def _evaluate(backend: ModelBackend) -> str:
         f"  replay misses  {len(result.missed)} (scored as failures, shown as missing)",
         *(f"  ! {safe(notice)}" for notice in result.snapshot.notices),
     ]
-    return "\n".join([report(cases, scored, version), "", *lines])
+    top = []
+    if result.stopped:  # before the scores, which are not the model's alone
+        failed = fallbacks - result.unasked
+        top = [
+            f"! {backend.name} stopped early: {safe(result.stopped)}. The remaining {result.unasked} of "
+            f"{len(entries)} threads",
+            "! were scored with the rules' answers, so every number below is a mixed result:",
+            f"! {len(scored) - fallbacks} threads by {backend.name}, {fallbacks} by the rules "
+            f"({result.unasked} not answered before the stop, {failed} refused or failed).",
+            "",
+        ]
+    return "\n".join([*top, report(cases, scored, version, missed), "", *lines])
 
 
 def _ask(question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]) -> str:

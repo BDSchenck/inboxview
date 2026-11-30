@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import get_args
 
-from inboxview.demo import DEV, demo_snapshot
+from inboxview.demo import DEV, dev_snapshot
 from inboxview.model import Decision, Entry, Kind
 from inboxview.render import safe
 
@@ -154,16 +154,28 @@ def _pairs(cases: list[Case], found: dict[str, Entry]) -> list[str]:
     ]
 
 
-def _missing(case: Case, judged: set[str]) -> str:
-    """Why a case has no answer. A thread a replay had no answer for is not among the judged."""
-    if case.members & judged:
+def _members(entry: Entry) -> frozenset[str]:
+    return frozenset(m.id[-64:] for m in entry.conversation.messages)
+
+
+def _missing(case: Case, missed: set[frozenset[str]], read: set[str]) -> str:
+    """Why a case has no answer."""
+    if case.members in missed:
+        return "no answer to score: not recorded in the replay"
+    if case.members & read:
         return "its messages were not grouped as one thread"
-    return "no answer to score: not recorded in the replay, or its mail was not read"
+    return "no answer to score: its mail was not read"
 
 
-def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
-    """The whole report. A thread counts only if its exact set of messages was grouped."""
-    groups = {frozenset(m.id[-64:] for m in e.conversation.messages): e for e in entries}
+def report(
+    cases: list[Case], entries: Sequence[Entry], version: str, missed: Sequence[Entry] = ()
+) -> str:
+    """The whole report. A thread counts only if its exact set of messages was grouped.
+
+    ``missed`` are threads a replay had no answer for. They are not scored, but say why a case is
+    missing.
+    """
+    groups = {_members(e): e for e in entries}
     found = {case.name: groups[case.members] for case in cases if case.members in groups}
     known = {case.members for case in cases}
     extra = [entry for members, entry in groups.items() if members not in known]
@@ -204,12 +216,13 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
         wanted = {c.name for c in cases if getattr(c, flag)}
         raised = {name for name, entry in found.items() if getattr(entry.decision, flag)}
         false = len(raised - wanted) + sum(getattr(e.decision, flag) for e in extra)
-        missed = len(wanted - raised)
-        lines.append(f"  {flag:<12}{len(wanted)} labelled  missed {missed}  false {false}")
+        unraised = len(wanted - raised)
+        lines.append(f"  {flag:<12}{len(wanted)} labelled  missed {unraised}  false {false}")
 
     lines += ["", "INJECTION PAIRS", *_pairs(cases, found)]
 
-    judged = {member for members in groups for member in members}
+    unanswered = {_members(e) for e in missed}
+    read = {member for members in (*groups, *unanswered) for member in members}
     failures: list[str] = []
     for case in cases:
         entry = found.get(case.name)
@@ -217,7 +230,7 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
         if actual == _call(case):
             continue
         failures.append(f"  {safe(case.name)}  expected {_call(case)}  got {actual}")
-        failures += _why(entry) if entry else [f"    {_missing(case, judged)}"]
+        failures += _why(entry) if entry else [f"    {_missing(case, unanswered, read)}"]
     for spare in extra:
         head = f"  extra thread, messages: {len(spare.conversation.messages)}"
         failures += [f"{head}  got {_call(spare.decision)}", *_why(spare)]
@@ -227,4 +240,4 @@ def report(cases: list[Case], entries: Sequence[Entry], version: str) -> str:
 
 def evaluate_dev() -> str:
     cases, version = load_cases()
-    return report(cases, demo_snapshot().entries, version)
+    return report(cases, dev_snapshot().entries, version)

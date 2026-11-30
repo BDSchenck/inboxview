@@ -69,8 +69,8 @@ command, which it finds on `PATH` but never in the current directory.
 - **ACTIVITY** and **TODAY**: the latest decisions, and counts for the day.
 
 Each conversation keeps its letter. `done` and `show` are your own call and stand until a new
-message arrives in that conversation. Mail that may not be what it claims is marked `suspicious`
-(`!` in the narrowest layout) and always listed on its own row.
+message arrives in that conversation. Mail that could be posing as something it is not is marked
+`suspicious` (`!` in the narrowest layout) and always listed on its own row.
 
 The layout changes at 100 and 60 columns and needs at least 40. Letters and your calls are kept in
 your user state directory, or in `INBOXVIEW_STATE_DIR`, with short quotes from your mail.
@@ -90,6 +90,7 @@ the set has been looked at since. It says little about your own mail.
   still be wrong.
 - From and Date headers are claims. The `suspicious` flag checks only lookalikes of your own
   domains and an internal sender with an outside Reply-To.
+- A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.
 - Unreadable or oversized files are skipped and counted at the top of the screen.
 
 Python 3.10 or newer. The only dependency is Rich. MIT licence.

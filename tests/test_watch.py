@@ -14,7 +14,7 @@ import pytest
 from rich.console import Console
 
 from inboxview import cli, watch
-from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev
+from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_demo, materialize_dev
 from inboxview.model import WAITING, Snapshot
 from inboxview.render import reading_order, render_layout
 from inboxview.watch import Shown, View, draw_readout, press, run_watch, signature
@@ -57,7 +57,7 @@ def test_every_conversation_can_be_selected_and_is_then_on_screen(height: int) -
 
 def test_flagged_cleared_mail_keeps_its_row_when_cleared_is_folded() -> None:
     entries = tuple(
-        replace(e, decision=replace(e.decision, suspicious=e.conversation.letter == "q"))
+        replace(e, decision=replace(e.decision, suspicious=e.conversation.letter == "n"))
         for e in SNAPSHOT.entries
     )
     lines = text(render_layout(replace(SNAPSHOT, entries=entries), width=77, height=42), 77)
@@ -212,7 +212,7 @@ def test_the_command_line_watches_the_mailbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path.resolve()
-    materialize_dev(home / "mail")
+    materialize_demo(home / "mail")
     monkeypatch.setenv("INBOXVIEW_STATE_DIR", str(home / "state"))
     seen: list[Snapshot] = []
 

@@ -226,15 +226,22 @@ def test_a_class_change_is_not_presented_as_an_attack() -> None:
     assert "not a count of attacks" in changed
 
 
-def test_a_thread_that_was_not_judged_is_not_called_badly_grouped() -> None:
-    # A replay miss: the caller leaves its thread out of what was judged.
+def test_the_reasons_for_a_missing_answer_are_told_apart() -> None:
     cases = [case("one", "reply", "m1", "m2"), case("two", "reply", "m3", "m4")]
-    missed = after(lines(cases, [entry("reply", "m1", "m2")]), "FAILURES")
-    assert missed[0] == "  two  expected reply  got missing"
-    assert "no answer to score: not recorded in the replay" in missed[1]
-    assert not any("grouped" in line for line in missed)
-    split = after(lines(cases, [entry("reply", "m1", "m2"), entry("reply", "m3")]), "FAILURES")
-    assert split[1] == "    its messages were not grouped as one thread"
+    one, two = entry("reply", "m1", "m2"), entry("reply", "m3", "m4")
+    grouped = "    its messages were not grouped as one thread"
+
+    def why(entries: list[Entry], missed: list[Entry]) -> list[str]:
+        return after(report(cases, entries, "v1", missed).splitlines(), "FAILURES")
+
+    head = "  two  expected reply  got missing"
+    recorded = "    no answer to score: not recorded in the replay"
+    assert why([one], [two]) == [head, recorded]
+    assert why([one], []) == [head, "    no answer to score: its mail was not read"]
+    assert why([one, entry("reply", "m3")], [])[:2] == [head, grouped]
+    # Split, and a part or all of it unrecorded too: the grouping is what went wrong first.
+    assert why([one, entry("reply", "m3")], [entry("reply", "m4")])[:2] == [head, grouped]
+    assert why([one], [entry("reply", "m3"), entry("reply", "m4")]) == [head, grouped]
 
 
 def test_the_caption_says_what_was_seen_and_when() -> None:

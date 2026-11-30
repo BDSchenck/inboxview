@@ -67,6 +67,8 @@ class Triage(NamedTuple):
     snapshot: Snapshot
     missed: frozenset[str]  # revisions a replay had no answer for
     calls: int
+    stopped: str = ""  # why the batch ended early, if it did
+    unasked: int = 0  # how many were then left without an answer
 
 
 class _Collected:
@@ -118,12 +120,12 @@ def triage(
         if stopped:
             break
     snapshot = look(_Collected(backend.name, answers))
+    left = len(pending) - len(answers)
     if stopped:
-        left = len(pending) - len(answers)
         notice = f"{backend.name} stopped: {stopped}; the rules' answer stands for {left}"
         snapshot = replace(snapshot, notices=(*snapshot.notices, notice))
     missed = frozenset(r for r, found in answers.items() if isinstance(found, ReplayMiss))
-    return Triage(snapshot, missed, calls)
+    return Triage(snapshot, missed, calls, stopped, left)
 
 
 def _whose_call(entries: tuple[Entry, ...]) -> tuple[str, ...]:

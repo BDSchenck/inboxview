@@ -61,6 +61,7 @@ STORY = (
     "It was not sent",
     "inboxview done b",
     "you marked it done",
+    "inboxview explain p",
     "looks suspicious",
 )
 STILL = ("DEMO", "scripted demo", "NEEDS YOU", "CLEARED", "ACTIVITY", "TODAY", "looks suspicious")

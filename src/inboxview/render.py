@@ -470,7 +470,7 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
     if decision.actor != "rules":
         lines.append(Text(f"The rules say {baseline.kind}, because {_because(entry, baseline)}."))
     if decision.suspicious:
-        lines.append(Text("Suspicious: it may not be what it claims to be.", style=WARN))
+        lines.append(Text("Suspicious: it could be posing as something it is not.", style=WARN))
     if decision.protected:
         lines.append(Text("Protected: a direct question that Claude alone cannot clear."))
     lines += [Text(""), _rule("EVIDENCE", width)]

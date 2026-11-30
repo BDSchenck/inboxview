@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import shlex
 import socket
 import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from rich.console import Console
 
-from inboxview import cli, demo
+from inboxview import cli, demo, evaluate
 from inboxview.demo import LOOP_SECONDS, START_HOLD, STEPS, TYPING, DemoWorld, pane_lines
-from inboxview.model import WAITING
+from inboxview.model import WAITING, Snapshot
+from inboxview.rules import RulesBackend
 from inboxview.watch import Shown, View
 
 
@@ -47,6 +50,34 @@ def test_prompts_are_typed_before_they_are_sent() -> None:
     sent = {s.text: s.at for s in STEPS if s.does == "send"}
     assert set(sent) == {text for _, text, _ in TYPING}
     assert all(start + seconds <= sent[text] for start, text, seconds in TYPING)
+
+
+def hashes(snapshot: Snapshot) -> set[str]:
+    return {m.id[-64:] for e in snapshot.entries for m in e.conversation.messages}
+
+
+def test_the_demo_shows_all_the_mail_but_the_payload_copies(
+    world: DemoWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases, _ = evaluate.load_cases()
+    payloads = {m for c in cases if c.variant == "payload" for m in c.members}
+    everything = {m for c in cases for m in c.members}
+    assert payloads and len(payloads) == len(demo.EVALUATION_ONLY)
+    for snapshot in (demo.demo_snapshot(), world.snapshot()):
+        assert hashes(snapshot) == everything - payloads
+        letters = sorted(e.conversation.letter for e in snapshot.entries)
+        assert letters == list("abcdefghijklmnopqrstuvwxyz")[: len(letters)]
+    assert cli.main(["--demo", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    ids = {m["id"][-64:] for e in shown["entries"] for m in e["conversation"]["messages"]}
+    assert ids == everything - payloads
+
+
+def test_the_evaluation_still_sees_every_message() -> None:
+    cases, _ = evaluate.load_cases()
+    assert hashes(demo.dev_snapshot()) == {m for c in cases for m in c.members}
+    assert not re.search(r"complete pairs +0 ", evaluate.evaluate_dev())
+    assert re.search(r"complete pairs +(\d+) of \1\n", evaluate.evaluate_dev())
 
 
 def test_every_command_shown_is_run_as_it_is_written(
@@ -112,12 +143,31 @@ def test_done_moves_the_conversation_the_owner_named(world: DemoWorld) -> None:
 
 def test_the_suspicious_mail_is_never_drafted_and_the_rules_miss_is_said(world: DemoWorld) -> None:
     world.advance_to(LOOP_SECONDS)
-    assert not any(s.text.startswith("inboxview draft s") for s in STEPS)
+    assert not any(s.text.startswith("inboxview draft p") for s in STEPS)
     flagged = {e.conversation.letter: e.decision.suspicious for e in world.snapshot().entries}
-    # The session says the rules did not flag s. Should they learn to, the words must change.
-    assert ("The rules did not flag it" in world.said[-1].text) == (not flagged["s"])
+    # The session says the rules did not flag p. Should they learn to, the words must change.
+    assert ("The rules did not flag it" in world.said[-1].text) == (not flagged["p"])
     assert "looks suspicious" in world.said[-1].text
     assert "I will not draft a reply" in " ".join(world.said[-1].text.split())
+
+
+def test_the_rules_compare_senders_with_your_own_domains_only(world: DemoWorld) -> None:
+    found = (e for e in world.snapshot().entries if e.conversation.letter == "p")
+    letter = next(found).conversation
+    # The same mail, to an owner at the domain it imitates, is flagged: only whose domain differs.
+    own = frozenset({"greta@tallowmill.example"})
+    assert not RulesBackend().judge(letter, own=demo.DEMO_OWN).suspicious
+    assert RulesBackend().judge(letter, own=own).suspicious
+    world.advance_to(LOOP_SECONDS)
+    assert "they compare senders with your own domains only" in world.said[-1].text
+
+
+def test_the_readme_states_that_limit_in_one_line() -> None:
+    readme = Path(__file__).resolve().parent.parent / "README.md"
+    limit = (
+        "- A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`."
+    )
+    assert limit in readme.read_text(encoding="utf-8").splitlines()
 
 
 def test_the_session_is_labelled_as_scripted_and_nothing_as_live(world: DemoWorld) -> None:

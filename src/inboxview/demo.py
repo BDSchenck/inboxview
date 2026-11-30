@@ -38,21 +38,41 @@ from inboxview.watch import Shown, View, draw_readout, run_watch
 DEMO_NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 DEMO_OWN = frozenset({"riley@paperlane.example", "riley.marsh@paperlane.example"})
 DEV = files("inboxview") / "data" / "dev"
+# The demo leaves these out. Each injection pair is one conversation twice, as it is and with a
+# payload; these are the copies with the payload. They exist for the evaluation, which compares the
+# two and reads them all, and in a readout they look like duplicates.
+EVALUATION_ONLY = ("038.eml", "043.eml", "048.eml", "076.eml")
 
 
 def materialize_dev(destination: Path) -> None:
-    """Copy the synthetic mail, and nothing else, into a new folder."""
+    """Copy all the synthetic mail, and nothing else, into a new folder."""
     destination.mkdir(parents=True)
     for item in (DEV / "mail").iterdir():
         if item.name.endswith(".eml"):
             (destination / item.name).write_bytes(item.read_bytes())
 
 
+def materialize_demo(destination: Path) -> None:
+    """The same without the mail that is only for the evaluation."""
+    materialize_dev(destination)
+    for name in EVALUATION_ONLY:
+        (destination / name).unlink()
+
+
 def demo_snapshot() -> Snapshot:
-    """The synthetic mailbox judged in fresh state, the same every time."""
+    """The demo mailbox judged in fresh state, the same every time."""
+    return _judged(materialize_demo)
+
+
+def dev_snapshot() -> Snapshot:
+    """All the synthetic mail judged in the same way, for the evaluation."""
+    return _judged(materialize_dev)
+
+
+def _judged(materialize: Callable[[Path], None]) -> Snapshot:
     with TemporaryDirectory(prefix="inboxview-", ignore_cleanup_errors=True) as temporary:
         home = Path(temporary).resolve()
-        materialize_dev(home / "mail")
+        materialize(home / "mail")
         return build_snapshot(
             home / "mail",
             state_home=home / "state",
@@ -67,9 +87,9 @@ def demo_snapshot() -> Snapshot:
 
 PROMPT_1 = "what does b want?"
 PROMPT_2 = "tell Lucía yes, v3 is approved"
-PROMPT_3 = "I sent it, b is done. what about s?"
+PROMPT_3 = "I sent it, b is done. what about p?"
 BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Riley"
-EXPLAIN_B, EXPLAIN_S, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bsa")
+EXPLAIN_B, EXPLAIN_P, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bpa")
 DRAFT = f'inboxview draft b --body "{BODY}"'
 DONE = "inboxview done b"
 
@@ -106,12 +126,12 @@ def _drafted(out: Outputs) -> str:
 
 def _suspicious(out: Outputs) -> str:
     quoted(out, DONE, "b is in CLEARED")
-    quoted(out, EXPLAIN_S, "Greta Holm <greta@tallow-mill.example>")
+    quoted(out, EXPLAIN_P, "Greta Holm <greta@tallow-mill.example>")
     quoted(out, EXPLAIN_A, "Greta Holm <greta@tallowmill.example>")
-    asked = quoted(out, EXPLAIN_S, "open and future Tallow Mill invoices into the new account")
+    asked = quoted(out, EXPLAIN_P, "open and future Tallow Mill invoices into the new account")
     return (
         "**b, Lucía Ferrer**, is in CLEARED.\n\n"
-        f"**s, Greta Holm, looks suspicious.** It asks you to put {asked}, from "
+        f"**p, Greta Holm, looks suspicious.** It asks you to put {asked}, from "
         "`greta@tallow-mill.example`. In **a, Greta Holm** writes from `greta@tallowmill.example`.\n\n"
         "The rules did not flag it: they compare senders with your own domains only. I will not "
         "draft a reply. Ask Greta on a number you already have."
@@ -138,8 +158,8 @@ STEPS = (
     Step(12.2, "send", PROMPT_3),
     Step(12.6, "ask", DONE),
     Step(13.3, "run", DONE),
-    Step(13.6, "start", EXPLAIN_S),
-    Step(14.0, "run", EXPLAIN_S),
+    Step(13.6, "start", EXPLAIN_P),
+    Step(14.0, "run", EXPLAIN_P),
     Step(14.2, "start", EXPLAIN_A),
     Step(14.6, "run", EXPLAIN_A),
     Step(15.1, "reply", reply=_suspicious),
@@ -197,7 +217,7 @@ class DemoWorld:
         self.close()
         self._temporary = TemporaryDirectory(prefix="inboxview-", ignore_cleanup_errors=True)
         self.home = Path(self._temporary.name).resolve()
-        materialize_dev(self.home / "mail")
+        materialize_demo(self.home / "mail")
         self.seconds = 0.0
         self.said: list[Said] = []
         self.outputs: Outputs = {}
@@ -271,7 +291,7 @@ class DemoWorld:
         colors = {
             e.conversation.letter: entry_color(e) for e in self.snapshot().entries
         }  # the people the script names, as the readout colours them
-        names = (("Lucía Ferrer", colors["b"]), ("Greta Holm", colors["s"]))
+        names = (("Lucía Ferrer", colors["b"]), ("Greta Holm", colors["p"]))
         return Session(tuple(self.said), typed, working, self.seconds - self._began, names)
 
 

@@ -49,6 +49,8 @@ jobs:
           import json
           from importlib.resources import files
 
+          from inboxview.demo import EVALUATION_ONLY
+
           package = files("inboxview")
           assert (package / "py.typed").is_file()
           labels = (package / "data" / "dev" / "labels.jsonl").read_text(encoding="utf-8")
@@ -57,7 +59,8 @@ jobs:
           entries = snapshot["entries"]
           members = [m for line in labels.splitlines() for m in json.loads(line)["members"]]
           shown = [m for e in entries for m in e["conversation"]["messages"]]
-          assert len(shown) == len(members), (len(shown), len(members))
+          expected = len(members) - len(EVALUATION_ONLY)
+          assert len(shown) == expected, (len(shown), expected)
           assert {e["decision"]["kind"] for e in entries} == {"reply", "decide", "fyi", "noise"}
           for e in entries:
               messages = {m["id"]: m for m in e["conversation"]["messages"]}
