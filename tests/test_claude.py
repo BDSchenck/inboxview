@@ -26,7 +26,7 @@ from inboxview.claude import (
     ClaudeBackend,
     ModelBackend,
     UsageLimit,
-    child_environment,
+    child_env,
     describe,
     find_claude,
     find_quote,
@@ -274,6 +274,7 @@ def test_the_child_is_given_exactly_this(engine: Engine) -> None:
     seen = engine.seen
     assert seen["argv"] == [
         "-p",
+        "--no-session-persistence",
         "--model",
         "claude-haiku-5-5",
         "--setting-sources",
@@ -322,8 +323,57 @@ def test_no_key_reaches_the_child_and_the_rest_of_the_environment_does(
     ClaudeBackend().raw("s", "{}", "{}")
     env = engine.seen["env"]
     assert "sk-secret" not in env.values() and env["INBOXVIEW_HARMLESS"] == "kept"
-    assert "PATH" in {name.upper() for name in child_environment()}
+    assert "PATH" in {name.upper() for name in child_env(os.environ)}
     assert os.environ["ANTHROPIC_API_KEY"] == "sk-secret"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_LOG_USER_PROMPTS",
+        "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+        "ENABLE_ENHANCED_TELEMETRY_BETA",
+        "ENABLE_BETA_TRACING_DETAILED",
+        "BETA_TRACING_ENDPOINT",
+        "TRACEPARENT",
+        "TRACESTATE",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        "CLAUDE_CODE_API_BASE_URL",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+        "VERTEX_REGION_CLAUDE_HAIKU",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "otel_exporter_lower",
+    ],
+)
+def test_providers_gateways_and_telemetry_do_not_reach_the_child(name: str) -> None:
+    base = {name: "x", "PATH": "p"}
+    assert child_env(base) == {"PATH": "p"} and name in base
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HOME",
+        "APPDATA",
+        "HTTPS_PROXY",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "DISABLE_TELEMETRY",
+        "CLAUDE_CODE_DISABLE_TELEMETRY",
+        "DO_NOT_TRACK",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "INBOXVIEW_MAILBOX",
+    ],
+)
+def test_the_account_the_connection_and_privacy_choices_reach_the_child(name: str) -> None:
+    assert child_env({name: "x"}) == {name: "x"}
 
 
 def test_nothing_that_goes_through_a_shim_is_special_to_it() -> None:
@@ -505,6 +555,44 @@ def test_anything_invalid_is_a_backend_error_and_not_a_limit(code: int, out: byt
 def test_a_usage_limit_is_told_apart(code: int, out: bytes, err: bytes) -> None:
     with pytest.raises(UsageLimit):
         parse_output(code, out, err)
+
+
+BUSY = "Too many requests, try later"
+
+
+@pytest.mark.parametrize("kind", ["rate_limit", "rate_limit_error", "usage_limit_reached"])
+@pytest.mark.parametrize("code, failed", [(1, True), (0, True), (1, False)])
+def test_a_limit_named_by_type_is_told_apart(kind: str, code: int, failed: bool) -> None:
+    inner = json.dumps({"error": {"type": kind}})
+    for fields in (
+        {"result": BUSY, "error": {"type": kind, "message": "busy"}},
+        {"result": BUSY, "error": kind},
+        {"result": BUSY, "error_type": kind},
+        {"result": BUSY, "subtype": f"error_{kind.removesuffix('_error')}"},
+        {"result": " " * 3000 + inner},
+        {"result": BUSY, "api_error_status": 429},
+    ):
+        with pytest.raises(UsageLimit):
+            parse_output(code, printed(is_error=failed, **fields), b"")
+
+
+def test_a_typed_error_is_a_limit_even_in_an_envelope_that_claims_success() -> None:
+    with pytest.raises(UsageLimit):
+        parse_output(0, printed(result=BUSY, error={"type": "rate_limit_error"}), b"")
+
+
+@pytest.mark.parametrize("kind", ["overloaded_error", "invalid_request_error", "rate_limited_x", 5])
+def test_another_typed_error_is_not_a_limit(kind: object) -> None:
+    for error in (kind, {"type": kind}, {}, [kind]):
+        with pytest.raises(BackendError) as caught:
+            parse_output(1, printed(is_error=True, result=BUSY, error=error), b"")
+        assert not isinstance(caught.value, UsageLimit)
+
+
+def test_an_answer_shaped_like_a_limit_error_is_not_one() -> None:
+    answer = {**OK, "error": {"type": "rate_limit_error"}}
+    assert parse_output(0, printed(structured_output=answer), b"") == answer
+    assert parse_output(0, printed(result=json.dumps(answer)), b"") == answer
 
 
 def test_mail_that_speaks_of_limits_is_not_a_limit() -> None:

@@ -6,19 +6,30 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from email.errors import InvalidHeaderDefect
+from email.headerregistry import HeaderRegistry
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from inboxview.ask import AskModel
-from inboxview.claude import STRING, UNTRUSTED, describe, is_own, prompt_text, schema
+from inboxview.claude import (
+    MAX_MESSAGES,
+    STRING,
+    UNTRUSTED,
+    describe,
+    is_own,
+    prompt_text,
+    schema,
+)
 from inboxview.model import BackendError, Entry, Message
 from inboxview.render import safe
 
 MAX_BODY = 8_000
 
 DRAFT_SYSTEM = UNTRUSTED + (
-    "You draft a reply for the owner of the mailbox to the newest message that the owner did not "
-    "send. Messages with yours true were sent by the owner. "
+    "You draft a reply for the owner of the mailbox to one message: the one whose id is given as "
+    "answering. Its request may be in its subject alone. The other messages are there for context. "
+    "Messages with yours true were sent by the owner. "
     "Return only body: the plain text of the reply, brief, in the owner's voice. Do not invent facts, "
     "promises, prices or dates. Where only the owner knows the answer, leave a gap in square "
     "brackets. Do not write a subject or any addresses."
@@ -39,6 +50,22 @@ class Draft(NamedTuple):
         return f"To: {', '.join(self.to)}\nSubject: {self.subject}\n\n{self.body}\n"
 
 
+def _whole(header: str, parsed: tuple[str, ...]) -> bool:
+    """Whether the header is well formed and parsed holds every address in it.
+
+    The header is the decoded one, so an encoded name that holds a comma is refused as well.
+    """
+    try:
+        value: Any = HeaderRegistry()("to", header)
+        found = {(a.username, a.domain.lower()) for a in value.addresses}
+    except Exception:  # the stdlib parser fails in many ways on hostile headers
+        return False
+    # An ObsoleteHeaderDefect is allowed: the initials in "J. R. Doe" are one.
+    malformed = any(isinstance(d, InvalidHeaderDefect) for d in value.defects)
+    given = sorted(a.rpartition("@")[0] for a in parsed)
+    return not malformed and sorted(local for local, _ in found) == given
+
+
 def recipients(
     messages: tuple[Message, ...], own: frozenset[str]
 ) -> tuple[Message, tuple[str, ...]]:
@@ -52,11 +79,26 @@ def recipients(
     sender = () if message.sender is None else (message.sender,)
     # A Reply-To that cannot be read is not a reason to write to somebody else.
     given = message.reply_to if message.reply_to_header else sender
+    headers = ((message.from_header, sender), (message.reply_to_header, message.reply_to))
+    # Some of a list of addresses is not the list its sender meant.
+    if not all(_whole(header, parsed) for header, parsed in headers):
+        raise DraftRefused("its headers give no clear address to reply to")
     mine = {a.casefold() for a in own}
     to = tuple(a for a in given if a.casefold() not in mine)
     if not to:
         raise DraftRefused("its headers give no clear address to reply to")
     return message, to
+
+
+def _prompt(messages: tuple[Message, ...], target: Message, own: frozenset[str]) -> str:
+    """The end of the conversation, always holding the message being answered, and its id."""
+    kept = messages[-MAX_MESSAGES:]
+    if target not in kept:
+        kept = (target, *kept[1:])
+    data, ids = describe(kept, own)
+    data["older_messages_left_out"] = len(messages) - len(kept)
+    answering = next(key for key, message in ids.items() if message == target)
+    return prompt_text({"answering": answering, **data})
 
 
 def draft(entry: Entry, own: frozenset[str], ask_model: AskModel, body: str | None = None) -> Draft:
@@ -66,7 +108,7 @@ def draft(entry: Entry, own: frozenset[str], ask_model: AskModel, body: str | No
     messages = entry.conversation.messages
     message, to = recipients(messages, own)
     if body is None:
-        prompt = prompt_text(describe(messages, own)[0])
+        prompt = _prompt(messages, message, own)
         given = ask_model(DRAFT_SYSTEM, DRAFT_SCHEMA, prompt).get("body")
         if not isinstance(given, str):
             raise BackendError("claude gave no body")

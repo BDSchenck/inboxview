@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,13 @@ from inboxview.claude import ModelBackend, UsageLimit
 from inboxview.demo import materialize_dev
 from inboxview.mail import read_mailbox
 from inboxview.model import BackendError
-from inboxview.replay import RecordingBackend, ReplayBackend, ReplayMiss, recording_key
+from inboxview.replay import (
+    RecordingBackend,
+    ReplayBackend,
+    ReplayMiss,
+    check_recordings,
+    recording_key,
+)
 
 ANSWER = {"kind": "fyi", "quote": "boxes", "message": "m1"}
 
@@ -114,7 +121,188 @@ def test_oversized_recordings_are_refused(tmp_path: Path, monkeypatch: pytest.Mo
         ReplayBackend(path, "m")
 
 
+# What may be recorded to
+
+
+def recorded(path: Path, *prompts: str) -> bytes:
+    for prompt in prompts or ("p",):
+        RecordingBackend(Fake(ANSWER), path).raw("s", "{}", prompt)
+    return path.read_bytes()
+
+
+def refused(path: Path, mailbox: Path | None = None) -> None:
+    before = path.read_bytes() if path.is_file() else None
+    fake = Fake(ANSWER)
+    with pytest.raises(ValueError):
+        check_recordings(path, mailbox)
+    with pytest.raises(ValueError):
+        RecordingBackend(fake, path, mailbox)
+    assert fake.calls == 0
+    assert (path.read_bytes() if path.is_file() else None) == before
+
+
+HEX = "0" * 64
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "\n",
+        "From: a@b.example\r\nSubject: Hi\r\n\r\nHello\r\n",
+        "{}\n",
+        "{",
+        '{"key": "00',
+        '{"key": "k", "answer": {}}\n',
+        f'{{"key": "{HEX}", "answer": {{}}, "more": 1}}\n',
+        f'{{"key": "{HEX}", "answer": 3}}\n',
+        f'{{"key": "{HEX}", "answer": {{}}}}\nnot a row\n',
+        f'{{"key": "{HEX}", "answer": {{}}}}\nnot a tail',
+    ],
+)
+def test_a_file_that_is_not_a_recording_is_refused_untouched(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "other.txt"
+    path.write_bytes(text.encode())
+    refused(path)
+
+
+def test_a_folder_is_refused_and_a_new_file_or_a_recording_is_not(tmp_path: Path) -> None:
+    refused(tmp_path)
+    check_recordings(tmp_path / "new.jsonl", None)
+    assert not (tmp_path / "new.jsonl").exists()
+    recorded(tmp_path / "r.jsonl")
+    check_recordings(tmp_path / "r.jsonl", tmp_path / "box")
+
+
+def test_the_mailbox_is_refused_even_for_a_file_that_is_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = tmp_path / "box"
+    (box / "cur").mkdir(parents=True)
+    refused(box / "r.jsonl", box)
+    refused(box / "cur" / "r.jsonl", box)
+    # eval is given no mailbox, but knows the configured one.
+    monkeypatch.setenv("INBOXVIEW_MAILBOX", str(box))
+    refused(box / "r.jsonl")
+    assert not list(box.rglob("*.jsonl"))
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_a_hard_link_is_refused(tmp_path: Path, valid: bool) -> None:
+    path, box = tmp_path / "r.jsonl", tmp_path / "box"
+    box.mkdir()
+    if valid:
+        recorded(path)
+    else:
+        path.write_bytes(b"From: a@b.example\r\n\r\nHello\r\n")
+    try:
+        os.link(path, box / "1.eml")
+    except OSError:
+        pytest.skip("hard links are not allowed here")
+    refused(path, box)
+
+
+def test_a_file_that_changes_after_the_check_is_not_written(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    backend = RecordingBackend(Fake(ANSWER), path)
+    path.write_bytes(b"somebody else's\n")
+    with pytest.raises(BackendError, match="recorded"):
+        backend.raw("s", "{}", "p")
+    assert path.read_bytes() == b"somebody else's\n"
+
+
+def test_recording_stops_at_the_size_a_reader_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "r.jsonl"
+    before = recorded(path, "a", "b")
+    monkeypatch.setattr(replay, "MAX_RECORDINGS", len(before) + 5)
+    with pytest.raises(BackendError, match="recorded"):
+        RecordingBackend(Fake(ANSWER), path).raw("s", "{}", "c")
+    assert path.read_bytes() == before
+    assert len(ReplayBackend(path, "m").answers) == 2
+    monkeypatch.setattr(replay, "MAX_RECORDINGS", 5)
+    refused(path)
+    with pytest.raises(ValueError, match="too large"):
+        check_recordings(path, None)
+    with pytest.raises(BackendError, match="recorded"):
+        RecordingBackend(Fake(ANSWER), tmp_path / "n.jsonl").raw("s", "{}", "c")
+    assert not (tmp_path / "n.jsonl").exists()
+
+
+def test_a_recording_may_be_exactly_as_long_as_a_reader_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "r.jsonl"
+    monkeypatch.setattr(replay, "MAX_RECORDINGS", 2 * len(recorded(path, "a")))
+    recorded(path, "b")
+    assert len(ReplayBackend(path, "m").answers) == 2
+
+
+@pytest.mark.parametrize("cut", [1, 5, 60, 100])
+def test_a_partial_last_line_costs_only_itself(tmp_path: Path, cut: int) -> None:
+    path = tmp_path / "r.jsonl"
+    one = recorded(path, "a")
+    two = recorded(path, "b")
+    path.write_bytes(two[: len(one) + cut])
+    assert len(ReplayBackend(path, "m").answers) == 1
+    # The next recording takes its place and spoils nothing.
+    assert recorded(path, "b") == two
+    assert len(ReplayBackend(path, "m").answers) == 2
+
+
+def test_a_last_line_without_its_newline_is_kept(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_bytes(recorded(path, "a")[:-1])
+    recorded(path, "b")
+    assert len(ReplayBackend(path, "m").answers) == 2
+
+
+def test_a_partial_line_alone_is_replaced(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    whole = recorded(path, "a")
+    path.write_bytes(whole[:-5])
+    assert recorded(path, "a") == whole
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_a_write_that_fails_half_way_leaves_what_was_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool
+) -> None:
+    path = tmp_path / "r.jsonl"
+    before = recorded(path, "a") if earlier else None
+    write, calls = os.write, []
+
+    def failing(descriptor: int, data: Any) -> int:
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError(28, "no space left")
+        return write(descriptor, data[:20])
+
+    backend = RecordingBackend(Fake(ANSWER), path)
+    monkeypatch.setattr(os, "write", failing)
+    with pytest.raises(BackendError, match="recorded"):
+        backend.raw("s", "{}", "b")
+    monkeypatch.undo()
+    assert len(calls) == 2
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
 # The command line, over the packaged development set
+
+
+@pytest.mark.parametrize("name", ["1.eml", "new.jsonl"])
+def test_eval_refuses_to_record_over_mail(
+    run: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    box, mail = tmp_path / "box", b"From: a@b.example\r\n\r\nHello\r\n"
+    box.mkdir()
+    (box / "1.eml").write_bytes(mail)
+    monkeypatch.setenv("INBOXVIEW_MAILBOX", str(box))
+    fake = Fake()
+    code, _, err = run(fake, "eval", "--backend", "claude", "--recordings", str(box / name))
+    assert code == 1 and "inside the mailbox" in err and fake.calls == 0
+    assert [(p.name, p.read_bytes()) for p in box.iterdir()] == [("1.eml", mail)]
 
 
 @pytest.fixture

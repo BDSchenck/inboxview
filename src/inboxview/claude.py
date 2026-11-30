@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -79,8 +79,17 @@ _LIMIT = re.compile(
     r"(?i)\b(?:usage|rate|session|weekly|opus|sonnet|5-hour)[ _-]?limit|\blimit (?:reached|hit)"
     r"|\bhit your\b.{0,20}\blimit|\bout of (?:extra )?usage"
 )
-# Whatever would use an API key, or another provider, rather than the user's account.
-_FOREIGN = re.compile(r"(?i)ANTHROPIC_.*|.*_API_KEY|CLAUDE_CODE_(USE|API_KEY)_.*|AWS_BEARER_.*")
+# The same said as a type, such as rate_limit_error.
+_LIMIT_TYPE = re.compile(r"(?:error_)?(?:rate|usage)_limit(?:_(?:error|reached|exceeded))?")
+# Whatever would use an API key, another provider or a gateway rather than the user's account, or
+# send telemetry. Variables that turn telemetry off, such as DISABLE_TELEMETRY, have to stay.
+_FOREIGN = re.compile(
+    r"(?i)ANTHROPIC_.*|.*_API_KEY|AWS_BEARER_.*|VERTEX_REGION_.*"
+    r"|CLAUDE_CODE_(?:USE|API|SKIP_(?:BEDROCK|VERTEX|FOUNDRY|MANTLE)_AUTH|CUSTOM_OAUTH)(?:_.*)?"
+    r"|CLAUDE_CODE_(?:.*_)?GATEWAY(?:_.*)?"
+    r"|(?:CLAUDE_CODE_)?OTEL_.*|CLAUDE_CODE_(?:ENABLE|ENHANCED)_TELEMETRY.*"
+    r"|(?:ENABLE_)?(?:ENHANCED_TELEMETRY_BETA|BETA_TRACING).*|TRACEPARENT|TRACESTATE"
+)
 
 
 class UsageLimit(BackendError):
@@ -187,8 +196,9 @@ def _is_current(folder: Path) -> bool:
         return False  # an entry that does not exist, or no current directory
 
 
-def child_environment() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if not _FOREIGN.fullmatch(k)}
+def child_env(base: Mapping[str, str]) -> dict[str, str]:
+    """The environment for a Claude Code that only the user's own account and no collector sees."""
+    return {k: v for k, v in base.items() if not _FOREIGN.fullmatch(k)}
 
 
 class ClaudeBackend(ModelBackend):
@@ -203,7 +213,8 @@ class ClaudeBackend(ModelBackend):
         path = find_claude()
         if path is None:
             raise BackendError("the claude command was not found")
-        command = [path, "-p", "--model", self.model]
+        # Otherwise Claude Code keeps the conversation, and so the mail, among its own sessions.
+        command = [path, "-p", "--no-session-persistence", "--model", self.model]
         command += ["--setting-sources", "project", "--strict-mcp-config", "--tools", ""]
         command += ["--output-format", "json", "--json-schema", schema, "--system-prompt", system]
         shim = Path(path).suffix.lower() in (".cmd", ".bat")
@@ -220,7 +231,7 @@ def _run(command: list[str], data: bytes, timeout: float) -> tuple[int, bytes, b
     with TemporaryDirectory(prefix="inboxview-", ignore_cleanup_errors=True) as empty:
         options |= {"stdin": pipe, "stdout": pipe, "stderr": pipe, "cwd": empty}
         try:
-            process = subprocess.Popen(command, env=child_environment(), **options)
+            process = subprocess.Popen(command, env=child_env(os.environ), **options)
         except OSError:
             raise BackendError("the claude command could not be started") from None
 
@@ -274,7 +285,10 @@ def parse_output(code: int, out: bytes, err: bytes) -> dict[str, Any]:
     text = out.decode("utf-8", "replace")
     data = _loads(text)
     result = data.get("result") if data else None
-    if code != 0 or data is None or data.get("is_error") not in (None, False):
+    failed = code != 0 or data is None or data.get("is_error") not in (None, False)
+    if data is not None and _typed_limit(data, failed):
+        raise UsageLimit("usage limit reached")
+    if failed or data is None:
         said = result if isinstance(result, str) else text
         if _LIMIT.search(said[:2000]) or _LIMIT.search(err[:2000].decode("utf-8", "replace")):
             raise UsageLimit("usage limit reached")
@@ -287,6 +301,27 @@ def parse_output(code: int, out: bytes, err: bytes) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise BackendError("claude gave no valid answer")
     return answer
+
+
+def _typed_limit(data: dict[str, Any], failed: bool) -> bool:
+    """Whether the envelope itself names a limit, whatever its text says.
+
+    Never read from the structured answer or, without a failure, from the result: a model wrote those.
+    """
+    result = data.get("result")
+    if isinstance(result, str):
+        result = _loads(result)
+    envelopes = [data, *([result] if failed and isinstance(result, dict) else [])]
+    for envelope in envelopes:
+        error = envelope.get("error")
+        named = [error.get("type")] if isinstance(error, dict) else [error]
+        if failed:
+            named += [envelope.get(key) for key in ("subtype", "error_type")]
+            if envelope.get("api_error_status") == 429:
+                return True
+        if any(isinstance(name, str) and _LIMIT_TYPE.fullmatch(name) for name in named):
+            return True
+    return False
 
 
 def _loads(text: str) -> dict[str, Any] | None:
