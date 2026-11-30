@@ -100,7 +100,8 @@ def test_undated_mail_is_never_the_latest_and_a_tie_goes_to_the_later() -> None:
 
 def test_the_user_is_never_a_recipient() -> None:
     both = (ME, "Sales@paper.example", "n@reed.example")
-    assert to(msg(reply_to_header="all", reply_to=both)) == ("n@reed.example",)
+    message = msg(reply_to_header=", ".join(both), reply_to=both)
+    assert to(message) == ("n@reed.example",)
 
 
 @pytest.mark.parametrize(
@@ -159,6 +160,36 @@ def test_the_model_is_given_the_conversation_as_data() -> None:
     assert made.body == "Yes, go ahead."
 
 
+def prompted(*messages: Message) -> Any:
+    model = Model()
+    draft(entry(*messages), OWN, model)
+    return json.loads(model.calls[0][2])
+
+
+def test_the_prompt_names_the_message_being_answered() -> None:
+    old, new = msg("a", "old@reed.example", 9), msg("b", "new@reed.example", 3)
+    data = prompted(old, new, msg("c", ME, 1))
+    assert data["answering"] == "m2" and "answering" in DRAFT_SYSTEM
+    assert "new@reed.example" in data["messages"][1]["from"]
+
+
+@pytest.mark.parametrize("after", [10, 11, 12, 30])
+def test_the_message_being_answered_is_always_in_the_prompt(after: int) -> None:
+    mine = [msg(f"o{n}", ME, 1) for n in range(after)]
+    data = prompted(msg("old", "x@r.example", 99), msg("t"), *mine)
+    named = next(m for m in data["messages"] if m["id"] == data["answering"])
+    assert "n@reed.example" in named["from"] and not named["yours"]
+    assert len(data["messages"]) == min(12, after + 2)
+    assert data["older_messages_left_out"] == after + 2 - len(data["messages"])
+
+
+def test_a_request_in_the_subject_alone_can_be_answered() -> None:
+    data = prompted(msg(subject="Can you approve it?", body="", authored=()))
+    assert data["messages"][0]["wrote"] == ""
+    assert data["messages"][0]["subject"] == "Can you approve it?"
+    assert "subject alone" in DRAFT_SYSTEM
+
+
 def test_a_given_body_asks_no_model() -> None:
     model = Model()
     made = draft(entry(), OWN, model, "Line one\n\nLine two")
@@ -181,6 +212,41 @@ def test_the_body_is_safe_to_print_and_keeps_its_lines() -> None:
 @pytest.mark.parametrize("subject", ["Re: Proof", "RE: Proof", "re : Proof"])
 def test_a_reply_prefix_is_not_repeated(subject: str) -> None:
     assert draft(entry(msg(subject=subject)), OWN, Model()).subject == subject
+
+
+# Malformed addresses
+
+X = "n@reed.example"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        f"{X}, broken",
+        f"{X}, desk@",
+        f"{X}; desk@reed.example",
+        f"N <{X}> tail",
+        f"N <{X}",
+        f"{X}, desk@under_score.example",
+        f"boss@paper.example <{X}>",
+        f"{X}, <>",
+    ],
+)
+@pytest.mark.parametrize("field", ["from_header", "reply_to_header"])
+def test_a_malformed_or_partly_read_header_is_refused(field: str, header: str) -> None:
+    message = msg(**{field: header}, reply_to=(X,) if field == "reply_to_header" else ())
+    model = Model()
+    for body in (None, "My words."):
+        with pytest.raises(DraftRefused, match="clear address"):
+            draft(entry(message), OWN, model, body)
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    "header", [X, f"N <{X}>", f'"Reed, N" <{X}>', f"J. R. Reed <{X}>", f"Jörg <{X}>", f"<{X}>"]
+)
+def test_a_well_formed_header_is_not_refused(header: str) -> None:
+    assert to(msg(reply_to_header=header, reply_to=(X,))) == (X,)
 
 
 # Files
