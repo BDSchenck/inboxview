@@ -1,7 +1,8 @@
 """Turn a snapshot, or one entry of it, into Rich text.
 
-Four sections, NEEDS YOU, CLEARED, ACTIVITY and TODAY, under a one-line header. The look and the
-layout widths are agentview's. Mail is data: everything that came from a message, a file or an
+Four sections, NEEDS YOU, CLEARED, ACTIVITY and TODAY. The one-shot readout has a one-line header
+above them; the live one has none, and keeps TODAY and the key hints on its last two rows. The look
+and the layout widths are agentview's. Mail is data: everything that came from a message, a file or an
 error passes through :func:`safe`, so none of it can put an escape sequence on the terminal.
 """
 
@@ -157,8 +158,12 @@ def _clip(line: Text, width: int) -> Text:
     return line
 
 
-def _rule(title: str, width: int) -> Text:
-    return Text.assemble((title, "bold"), " ", ("─" * max(width - len(title) - 1, 0), DIM))
+def _rule(title: str, width: int, note: str = "") -> Text:
+    """A section's rule, with a dim note at its right end, clipped to leave some of the rule."""
+    end = Text(f" {note}" if note else "", style=DIM)
+    end.truncate(max(width - len(title) - 3, 0), overflow="ellipsis")
+    line = "─" * max(width - len(title) - 1 - end.cell_len, 0)
+    return Text.assemble((title, "bold"), " ", (line, DIM), end)
 
 
 def _spread(left: Text, right: Text, width: int) -> Text | None:
@@ -316,12 +321,12 @@ class _Renderer:
         line = _spread(left, right, self.width)
         return line or _clip(Text.assemble(left, " · ", right), self.width)
 
+    def resize(self) -> Text:
+        return _clip(Text(f"Resize terminal to at least {MIN_WIDTH} columns"), self.width)
+
     def render(self) -> RenderableType:
         if self.width < MIN_WIDTH:
-            resize = Text(f"Resize terminal to at least {MIN_WIDTH} columns")
-            return Group(
-                _clip(Text("inboxview", style="bold"), self.width), _clip(resize, self.width)
-            )
+            return Group(_clip(Text("inboxview", style="bold"), self.width), self.resize())
         lines = [self.header(), *self.notices()]
         for title, body in (
             ("NEEDS YOU", self.needs_you()),
@@ -368,21 +373,26 @@ def render_layout(
     """The readout in exactly ``height`` lines, with one conversation highlighted."""
     layout = _Layout(snapshot, width, selected)
     if width < MIN_WIDTH:
-        return layout.render()
-    room = max(height - 1, 1)
+        return layout.resize()
+    foot = layout.footer(hint, keys)[:height]
+    top = layout.notices()
+    room = height - len(foot)
+    if len(top) > room:
+        more = Text(f"! … {len(top) - room + 1} more notices", style=DIM)
+        top = [*top[: room - 1], more] if room else []
+    room -= len(top)
     lines: list[Text] = []
     for rows, said, acts in _FITS:
         lines = layout.lines(rows, said, acts, None)
-        if len(lines) <= room:
+        if len(lines) < room:  # with a blank line above the footer
             break
-    else:
+    if len(lines) > room:
         lines = layout.lines(False, 0, 1, room)
-        if len(lines) > room:  # a very short screen: keep the selected row on it
-            top = max(0, min(layout.marked - room + 1, len(lines) - room))
-            lines = lines[top : top + room]
-    lines += [Text("")] * (room - len(lines))
-    does = "↑↓ select · Enter why · q quit" if keys else "Ctrl+C quits"
-    return Group(*lines, _clip(Text(safe(hint) if hint else does, style=DIM), width))
+        # On a very short screen, keep the selected row in sight.
+        start = max(0, min(layout.marked - room + 1, len(lines) - room))
+        lines = lines[start : start + room]
+    blank = [Text("")] * (room - len(lines))
+    return Group(*top, *lines, *blank, *foot)
 
 
 class _Layout(_Renderer):
@@ -396,15 +406,19 @@ class _Layout(_Renderer):
         rest = [
             *self._section("CLEARED", self._cleared(rows)),
             *self._section("ACTIVITY", self.activity()[:acts]),
-            *self._section("TODAY", [self.today()]),
         ]
-        head = [self.header(), *self.notices()]
         body = [line for row in needs for line in row] or self.needs_you()
+        head = [Text("")] if self.notices() else []
         if room is not None and needs:
-            body = self._window(needs, room - len(head) - len(rest) - 2)
-        lines = [*head, *self._section("NEEDS YOU", body), *rest]
+            body = self._window(needs, room - len(head) - len(rest) - 1)
+        lines = [*head, _rule("NEEDS YOU", self.width), *body, *rest]
         self.marked = next((i for i, line in enumerate(lines) if line.style == SELECTED), 0)
         return lines
+
+    def footer(self, hint: str | None, keys: bool) -> list[Text]:
+        """TODAY, with the key hints, or a message in their place, at the end of its rule."""
+        does = "↑↓ select · Enter why · q quit" if keys else "Ctrl+C quits"
+        return [_rule("TODAY", self.width, safe(hint) if hint else does), self.today()]
 
     def _section(self, title: str, body: list[Text]) -> list[Text]:
         return [Text(""), _rule(title, self.width), *body]

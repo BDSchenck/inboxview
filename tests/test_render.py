@@ -23,7 +23,13 @@ from inboxview.model import (
     Span,
     Today,
 )
-from inboxview.render import format_age, list_lines, render_explanation, render_snapshot
+from inboxview.render import (
+    format_age,
+    list_lines,
+    render_explanation,
+    render_layout,
+    render_snapshot,
+)
 
 NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 
@@ -236,6 +242,14 @@ def test_header_counts_and_skips() -> None:
     lines = screen()
     assert "4 waiting" in lines[0] and "9 conversations" in lines[0] and "16:00:00" in lines[0]
     assert "2 files skipped" in lines[1]
+
+
+@pytest.mark.parametrize("width", [40, 60, 77, 156])
+def test_only_the_one_shot_readout_has_a_header(width: int) -> None:
+    head = screen(width=width)[0]
+    assert head.startswith("inboxview") and head.endswith("DEMO") and "4 waiting" in head
+    live = plain(render_layout(replace(SNAPSHOT, skipped=0), width=width, height=42), width)
+    assert live[0].startswith("NEEDS YOU ─") and "DEMO" not in "\n".join(live)
 
 
 def test_one_unreadable_file_is_one_notice() -> None:

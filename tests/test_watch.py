@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import os
+import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -11,13 +13,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from rich.console import Console
+from rich.cells import cell_len
+from rich.console import Console, Group
 from rich.style import Style
+from rich.text import Text
 
 from inboxview import cli, keys, watch
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_demo, materialize_dev
 from inboxview.keys import MODES_OFF, MODES_ON
 from inboxview.model import WAITING, Snapshot
+from inboxview.render import SELECTED as ROW
 from inboxview.render import reading_order, render_layout
 from inboxview.watch import Shown, View, draw_readout, press, run_watch, signature
 
@@ -36,6 +41,140 @@ def text(renderable: Any, width: int, height: int = 200) -> list[str]:
 def test_the_readout_is_exactly_the_screen(width: int, height: int) -> None:
     lines = text(render_layout(SNAPSHOT, width=width, height=height), width)
     assert len(lines) == height and all(len(line) <= width for line in lines)
+
+
+NOTICES = ("files skipped: 1 unreadable", "not judged: 2")
+MANY = replace(
+    SNAPSHOT,
+    entries=tuple(
+        replace(e, conversation=replace(e.conversation, id=f"{e.conversation.id}{n}", letter=x))
+        for n in range(3)
+        for e, x in ((e, f"{e.conversation.letter}{n}") for e in SNAPSHOT.entries)
+    ),
+)
+NONE = replace(SNAPSHOT, entries=(), activity=())
+FEW = replace(SNAPSHOT, entries=SNAPSHOT.entries[:3])
+SIZES = [(w, h) for w in (40, 60, 77, 156) for h in (2, 3, 5, 8, 15, 24, 42)]
+HINT = "↑↓ select · Enter why · q quit"
+
+
+@pytest.mark.parametrize("notes", [(), NOTICES])
+@pytest.mark.parametrize("snapshot", [NONE, FEW, SNAPSHOT, MANY], ids="none few some many".split())
+@pytest.mark.parametrize(("width", "height"), SIZES)
+def test_the_footer_is_the_last_two_rows_and_there_is_no_header(
+    snapshot: Snapshot, notes: tuple[str, ...], width: int, height: int
+) -> None:
+    shown = replace(snapshot, notices=notes)
+    lines = text(render_layout(shown, width=width, height=height), width)
+    assert len(lines) == height and all(cell_len(line) <= width for line in lines)
+    assert lines[-2].startswith("TODAY ─") and lines[-2].endswith(f"─ {HINT}")
+    assert cell_len(lines[-2]) == width and " judged" in lines[-1]
+    assert sum(line.startswith("TODAY ─") for line in lines) == 1
+    assert not any(re.search(r"inboxview|DEMO|\d\d:\d\d:\d\d|\d waiting +·", x) for x in lines)
+    if not notes and height >= 8:
+        assert lines[0].startswith("NEEDS YOU ─")
+
+
+@pytest.mark.parametrize(("width", "height"), SIZES)
+def test_notices_come_first_however_short_the_screen(width: int, height: int) -> None:
+    shown = replace(MANY, notices=NOTICES)
+    for conversation in (None, *reading_order(shown)[::33]):
+        lines = text(render_layout(shown, width=width, height=height, selected=conversation), width)
+        room = height - 2
+        assert len(lines) == height
+        if room >= len(NOTICES):
+            assert [line.rstrip() for line in lines[:2]] == [f"! {n}" for n in NOTICES]
+        elif room:
+            assert lines[0].startswith("! … 2 more notices")
+
+
+@pytest.mark.parametrize("notes", [(), NOTICES])
+@pytest.mark.parametrize(
+    ("width", "height"), [(40, 5), (40, 24), (77, 8), (77, 42), (156, 5), (156, 42)]
+)
+def test_the_highlight_is_on_the_selected_conversation_at_every_size(
+    width: int, height: int, notes: tuple[str, ...]
+) -> None:
+    for snapshot in (SNAPSHOT, MANY):
+        shown, view = replace(snapshot, notices=notes), View()
+        for at, conversation in enumerate(reading_order(shown)):
+            press("down", view, shown)
+            assert view.selected == conversation
+            if snapshot is MANY and at % 7:
+                continue
+            drawn = draw_readout(Shown(shown), view, width, height)
+            assert isinstance(drawn, Group)
+            marked = [x.plain for x in drawn.renderables if isinstance(x, Text) and x.style == ROW]
+            letter = next(
+                e.conversation.letter for e in shown.entries if e.conversation.id == conversation
+            )
+            assert marked and letter in marked[0].split()[:2], (conversation, marked)
+
+
+def test_a_single_row_is_the_rule_with_its_hint() -> None:
+    for notes in ((), NOTICES):
+        drawn = render_layout(replace(SNAPSHOT, notices=notes), width=77, height=1)
+        (line,) = text(drawn, 77)
+        assert line.startswith("TODAY ─") and line.endswith(HINT)
+
+
+def test_the_freed_rows_go_to_the_sections() -> None:
+    # Exactly as tall as everything, with the line above the footer.
+    whole = text(render_layout(SNAPSHOT, width=77, height=200), 77)
+    used = max(i for i, line in enumerate(whole[:-2]) if line.strip()) + 1
+    assert whole[0].startswith("NEEDS YOU ─")
+    tight = text(render_layout(SNAPSHOT, width=77, height=used + 3), 77)
+    assert tight[:used] == whole[:used] and not tight[used].strip()
+    assert tight[-2:] == whole[-2:]
+
+
+@pytest.mark.parametrize("width", [40, 60, 77, 156])
+def test_whatever_the_hint_row_showed_is_on_the_rule(width: int) -> None:
+    def rule(**more: Any) -> str:
+        return text(render_layout(SNAPSHOT, width=width, height=24, **more), width)[-2]
+
+    assert rule().endswith(f"─ {HINT}")
+    assert rule(keys=False).endswith("─ Ctrl+C quits")
+    assert rule(hint="could not read: busy").endswith("─ could not read: busy")
+    assert rule(hint=" ") == "TODAY " + "─" * (width - 6)  # the still frame of the demo
+    for long in ("could not read: " + "x" * 300, "読めません" * 60, "bad\x1b[2J" * 60):
+        line = rule(hint=long)
+        assert cell_len(line) <= width and line.endswith("…") and line.startswith("TODAY ──")
+        assert "\x1b" not in line
+
+
+def test_the_hint_on_the_rule_is_dim() -> None:
+    drawn = render_layout(SNAPSHOT, width=77, height=24)
+    assert isinstance(drawn, Group)
+    rule = drawn.renderables[-2]
+    assert isinstance(rule, Text)
+    at = rule.plain.index(HINT)
+    assert any(s.style == "dim" and s.start <= at and s.end >= at + len(HINT) for s in rule.spans)
+
+
+def test_the_screen_before_the_first_reading_has_no_product_name() -> None:
+    console, out = terminal()
+    gate = threading.Event()
+
+    def look() -> Shown:
+        gate.wait(5)
+        return Shown(SNAPSHOT)
+
+    assert run_watch(console, look, reader=Keys(pause(0.1))) == 0
+    gate.set()
+    assert "reading…" in out.getvalue() and "inboxview" not in out.getvalue()
+
+
+def test_a_screen_too_narrow_only_asks_for_more_room() -> None:
+    lines = text(render_layout(SNAPSHOT, width=39, height=24), 39)
+    assert lines[0].startswith("Resize") and "inboxview" not in "\n".join(lines)
+
+
+def test_a_failed_reading_is_said_on_the_rule_and_the_footer_stays() -> None:
+    view = View(hint="could not read: busy")
+    lines = text(draw_readout(Shown(SNAPSHOT), view, 77, 24), 77)
+    assert lines[-2].endswith("─ could not read: busy") and " judged" in lines[-1]
+    assert not any(HINT in line for line in lines)
 
 
 def truecolor(height: int) -> Console:

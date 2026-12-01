@@ -189,7 +189,7 @@ def run_watch(
         # The keys come first: their signal handlers must be there before the screen is.
         with keys, _left(screen):
             screen.start()
-            screen.update(Text("inboxview  ·  reading…", style="dim"))
+            screen.update(Text("reading…", style="dim"))
             seen, reading = changed(), _Reading(look)
             started = checked = time.monotonic()
             while True:
@@ -227,7 +227,7 @@ def run_watch(
                         screen.update(draw(shown, view, *current))
                         size = current
                     else:
-                        waiting = view.hint or "inboxview  ·  reading…"
+                        waiting = view.hint or "reading…"
                         screen.update(Text(waiting, style="" if view.hint else "dim"))
                 time.sleep(0.03)
     except KeyboardInterrupt:

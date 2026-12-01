@@ -172,16 +172,12 @@ def test_the_readme_states_that_limit_in_one_line() -> None:
 
 def test_the_session_is_labelled_as_scripted_and_nothing_as_live(world: DemoWorld) -> None:
     screens = ["\n".join(frame(world))]
-    assert "scripted demo" in screens[0] and "DEMO" in screens[0]
+    assert "scripted demo" in screens[0]
     for step in STEPS:
         world.advance_to(step.at)
         screens.append("\n".join(frame(world)))
     for screen in screens:
-        assert (
-            "DEMO" in screen
-            and "scripted demo" in screen
-            and not re.search(r"\blive\b", screen, re.IGNORECASE)
-        )
+        assert "scripted demo" in screen and not re.search(r"\blive\b", screen, re.IGNORECASE)
 
 
 @pytest.mark.parametrize("width", [60, 81, 100, 156])
@@ -191,6 +187,9 @@ def test_the_panes_fill_the_screen_and_no_more(world: DemoWorld, width: int, hei
         world.advance_to(at)
         lines = frame(world, width, height)
         assert len(lines) == height and all(len(line) <= width for line in lines)
+        right = [line.rpartition("│")[2].strip() for line in lines] if width > 81 else lines
+        assert right[0].startswith("NEEDS YOU ─")
+        assert right[-2].startswith("TODAY ─") and " judged" in right[-1]
 
 
 def test_the_two_panes_are_equal(world: DemoWorld) -> None:
