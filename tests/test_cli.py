@@ -486,7 +486,9 @@ def test_a_locked_session_refuses_a_relative_draft_path(
     folder = tmp_path / "here" / "session"
     folder.mkdir(parents=True)
     monkeypatch.chdir(folder)
-    draft = ("draft", "a", "--body", "Yes.", "--out")
+    line = run("explain", "a")[1].splitlines()[-1]
+    address = line.removeprefix("a draft would go to: ")
+    draft = ("draft", "a", "--for", address, "--body", "Yes.", "--out")
     monkeypatch.setenv("INBOXVIEW_LOCKED", "1")
     code, out, err = run(*draft, path)
     assert (code, out) == (2, "") and "--out must be an absolute path" in err

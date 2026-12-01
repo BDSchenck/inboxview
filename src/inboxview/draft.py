@@ -6,10 +6,8 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from email.errors import InvalidHeaderDefect
-from email.headerregistry import HeaderRegistry
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 from inboxview.ask import AskModel
 from inboxview.claude import (
@@ -21,6 +19,7 @@ from inboxview.claude import (
     prompt_text,
     schema,
 )
+from inboxview.mail import read_addresses
 from inboxview.model import BackendError, Entry, Message
 from inboxview.render import _winner, safe
 from inboxview.rules import open_asks
@@ -45,10 +44,10 @@ class DraftRefused(Exception):
 
 
 class UnclearRecipient(DraftRefused):
-    """More than one person could be meant, and the letter does not say which."""
+    """The letter does not say who is meant, or it is not who was asked for."""
 
-    def __init__(self, candidates: tuple[Message, ...]) -> None:
-        super().__init__("more than one person could be meant")
+    def __init__(self, candidates: tuple[Message, ...], why: str = "") -> None:
+        super().__init__(why or "more than one person could be meant")
         self.candidates = candidates
 
 
@@ -68,14 +67,11 @@ def _whole(header: str, parsed: tuple[str, ...]) -> bool:
     The header is the decoded one, so an encoded name that holds a comma is refused as well.
     """
     try:
-        value: Any = HeaderRegistry()("to", header)
-        found = {(a.username, a.domain.lower()) for a in value.addresses}
-    except Exception:  # the stdlib parser fails in many ways on hostile headers
+        found = read_addresses(header)
+    except Exception:  # too long, or nested too deeply
         return False
-    # An ObsoleteHeaderDefect is allowed: the initials in "J. R. Doe" are one.
-    malformed = any(isinstance(d, InvalidHeaderDefect) for d in value.defects)
-    given = sorted(a.rpartition("@")[0] for a in parsed)
-    return not malformed and sorted(local for local, _ in found) == given
+    sure = found.clean and not found.refused and not found.doubtful
+    return sure and sorted(found.addresses) == sorted(parsed)
 
 
 def _newest(messages: tuple[Message, ...], own: frozenset[str]) -> Message:
@@ -138,12 +134,38 @@ def _prompt(messages: tuple[Message, ...], target: Message, own: frozenset[str])
     return prompt_text({"answering": answering, **data})
 
 
-def draft(entry: Entry, own: frozenset[str], ask_model: AskModel, body: str | None = None) -> Draft:
-    """A reply to one conversation. With a body given, the model is not asked."""
+def destination(entry: Entry, own: frozenset[str]) -> tuple[Message, tuple[str, ...]]:
+    """The message a draft would answer, and the addresses it would go to."""
     if entry.decision.suspicious or entry.baseline.suspicious:
         raise DraftRefused("this conversation is suspicious, so no reply is drafted")
+    return recipients(entry.conversation.messages, own, _answered(entry, own))
+
+
+def _names_exactly(asked: str, to: tuple[str, ...]) -> bool:
+    try:
+        found = read_addresses(asked)
+    except Exception:  # too long, or nested too deeply
+        return False
+    sure = found.clean and not found.refused and not found.doubtful
+    return sure and set(found.addresses) == set(to)
+
+
+def draft(
+    entry: Entry,
+    own: frozenset[str],
+    ask_model: AskModel,
+    body: str | None = None,
+    asked: str | None = None,
+) -> Draft:
+    """A reply to one conversation, to nobody but asked, if that is given.
+
+    With a body given, the model is not asked.
+    """
+    message, to = destination(entry, own)
     messages = entry.conversation.messages
-    message, to = recipients(messages, own, _answered(entry, own))
+    if asked is not None and not _names_exactly(asked, to):
+        people = {_person(m): m for m in messages if not is_own(m, own)}
+        raise UnclearRecipient(tuple(people.values()), f"it would go to {', '.join(to)}")
     note, newest = "", _newest(messages, own)
     if _person(newest) != _person(message):
         note = (

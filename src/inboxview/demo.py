@@ -90,7 +90,8 @@ PROMPT_2 = "tell Lucía yes, v3 is approved"
 PROMPT_3 = "I sent it, b is done. what about p?"
 BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Riley"
 EXPLAIN_B, EXPLAIN_P, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bpa")
-DRAFT = f'inboxview draft b --body "{BODY}"'
+LUCIA = "lucia@inkwellprint.example"
+DRAFT = f'inboxview draft b --for {LUCIA} --body "{BODY}"'
 DONE = "inboxview done b"
 
 Outputs = dict[str, str]  # what each command printed
@@ -109,6 +110,7 @@ def _wants(out: Outputs) -> str:
         EXPLAIN_B,
         "I need your sign-off by end of Friday the 16th or the slot goes to another job.",
     )
+    quoted(out, EXPLAIN_B, f"a draft would go to: {LUCIA}")
     return (
         "**b, Lucía Ferrer**, needs a decision from you: sign off the seed packet notebooks.\n\n"
         f"{asked}\n\n"

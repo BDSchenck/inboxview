@@ -52,11 +52,12 @@ ISOLATED = {
 }
 NOTICE = (
     "Claude sees what this session reads: `inboxview explain` gives it the sender, subject and "
-    "quoted evidence of one conversation, not its message bodies, and `inboxview list` the letter, "
-    "who with the address, class, age, subject and suspicious mark of all of them. `inboxview ask` "
-    "gives it claims with the quotes behind them, or says `not in this mailbox`, `an answer may be "
-    "there, but it could not be checked`, with letters, or `not found in the N conversations read, "
-    "of M that share a word with the question`, with what was not examined."
+    "quoted evidence of one conversation, and the address a draft would go to, not its message "
+    "bodies, and `inboxview list` the letter, who with the address, class, age, subject and "
+    "suspicious mark of all of them. `inboxview ask` "
+    "gives it claims with the quotes behind them, or says `an answer may be there, but it could not "
+    "be checked`, with letters, or `no answer found in the N conversations read, of M`, with what "
+    "was not read and that this is not proof that there is none."
 )
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')

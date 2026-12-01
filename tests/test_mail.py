@@ -127,12 +127,59 @@ def test_dates_without_a_usable_offset_are_unknown(tmp_path: Path, date: str) ->
     [
         ("boss@paper.example <x@other.example>", "x@other.example"),
         ("=?utf-8?q?boss=40paper.example=2C_?= <x@other.example>", "x@other.example"),
-        ("Orr, Nadia <nadia@client.example>", "nadia@client.example"),
+        ("Orr, Nadia <nadia@client.example>", None),  # "Orr" is not an address
+        ("boss@paper.example x <x@other.example>", "x@other.example"),
+        ('"boss <boss@paper.example>" <x@other.example>', "x@other.example"),
+        ('"a \\" b, <boss@paper.example>" <x@other.example>', "x@other.example"),
+        ("(boss@paper.example) x@other.example (Nadia (N.) Orr)", "x@other.example"),
+        ("J. R. Doe <x@other.example>", "x@other.example"),
+        ("=?utf-8?q?Orr=2C_N=2E?= <x@other.example>", "x@other.example"),
+        ("=?utf-8?q?boss=40paper=2Eexample_=3Cboss=40paper=2Eexample=3E?= <x@other.example>",
+         "x@other.example"),
+        ("Desk: x@other.example;", "x@other.example"),
+        ("x@other.example,", "x@other.example"),
+        ("\u0416\u0430\u043d\u043d\u0430 <x@other.example>", "x@other.example"),
+        *((refused, None) for refused in (
+            "=?utf-8?q?boss=40paper=2Eexample?=",
+            "=?utf-8?q?boss?=@paper.example",
+            "<boss@paper.example> <x@other.example>",
+            "<boss@paper.example> x@other.example",
+            "<x@other.example> boss",
+            "boss@paper.example x@other.example",
+            "boss(c)@paper.example",
+            "<@paper.example:x@other.example>",
+            "boss@paper.example@other.example",
+            '"boss"@paper.example',
+            '"boss <x@other.example>',
+            "boss (<x@other.example>",
+            "boss) <x@other.example>",
+            "<x@other.example",
+            "x@other.example>",
+            "<<x@other.example>>",
+            "a\\b <x@other.example>",
+            "[Ext] Nadia <x@other.example>",
+            "boss\x00 <x@other.example>",
+            "x@[192.0.2.1]",
+            "x..y@other.example",
+            "b\u00f6ss@paper.example",
+            "Desk: x@other.example",
+            "Desk: a@b.example; x@other.example",
+            "Desk: Inner: x@other.example;;",
+            ": x@other.example;",
+            "x@other.example;",
+            "Desk; <x@other.example>",
+            "mailto:x@other.example",
+            "Desk: Inner: x@other.example;",
+            "Desk:; x@other.example",
+            "[a <x@other.example>",
+            "a] <x@other.example>",
+            "a> <x@other.example>",
+        )),
         ('"Orr, Nadia" <nadia@client.example>', "nadia@client.example"),
         ("a@client.example, b@client.example", None),
         ("nobody", None),
     ],
-)
+)  # fmt: skip
 def test_sender_is_the_address_mail_would_go_to(
     tmp_path: Path, header: str, sender: str | None
 ) -> None:
@@ -142,6 +189,41 @@ def test_sender_is_the_address_mail_would_go_to(
 def test_reply_to_cannot_hide_behind_an_own_address(tmp_path: Path) -> None:
     extra = "Reply-To: sam@paper.example <x@other.example>\n"
     assert read_one(tmp_path, eml(extra=extra)).reply_to == ("x@other.example",)
+
+
+@pytest.mark.parametrize("name", ["Reply-To", "To", "Cc"])
+def test_one_thing_not_understood_refuses_the_whole_header_and_is_counted(
+    tmp_path: Path, name: str
+) -> None:
+    headers = f"From: nadia@client.example\n{name}: sam@paper.example, jo at paper\n"
+    message = read_one(tmp_path, eml(headers=headers))
+    assert (message.reply_to, message.to, message.cc) == ((), (), ())
+    notices = read_mailbox(tmp_path).notices
+    assert notices == ("messages with an address header not used, it is not well formed: 1",)
+
+
+def test_lists_and_groups_keep_their_order(tmp_path: Path) -> None:
+    to = 'b@x.example, "Orr, N" <a@x.example> , Team: c@x.example, D <d@x.example>;, e@x.example'
+    message = read_one(tmp_path, eml(headers=f"From: n@x.example\nTo: {to}\nCc: None:;\n"))
+    assert message.to == tuple(f"{local}@x.example" for local in "bacde")
+    assert message.cc == ()
+    assert read_mailbox(tmp_path).notices == ()
+
+
+def test_the_stdlib_has_no_say_in_who_an_address_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Unstructured:
+        def __init__(self) -> None:
+            self.real = mail._REGISTRY
+
+        def __call__(self, name: str, value: str) -> Any:
+            assert name == "subject"
+            return self.real(name, value)
+
+    monkeypatch.setattr(mail, "_REGISTRY", Unstructured())
+    message = read_one(tmp_path, eml())
+    assert (message.sender, message.to) == ("nadia@client.example", ("sam@paper.example",))
 
 
 def test_identity_survives_a_rename_and_copies_count_once(tmp_path: Path) -> None:
@@ -213,7 +295,7 @@ def parts(count: int) -> str:
 
 def test_depth_and_part_caps_are_exact(tmp_path: Path) -> None:
     assert read_one(tmp_path, (HEADERS + nested(11)).encode()).body == "Deep."
-    assert read_one(tmp_path, (HEADERS + parts(63)).encode()).body == "Text."
+    assert read_one(tmp_path, (HEADERS + parts(63)).encode()).body == " ".join(["Text."] * 63)
 
 
 @pytest.mark.parametrize(
@@ -374,7 +456,7 @@ def multipart(*sections: str) -> bytes:
     return (HEADERS + "Content-Type: multipart/mixed; boundary=b\n\n" + body + "--b--\n").encode()
 
 
-def test_first_inline_plain_part_is_the_body(tmp_path: Path) -> None:
+def test_inline_plain_parts_are_joined_in_order(tmp_path: Path) -> None:
     message = read_one(
         tmp_path,
         multipart(
@@ -387,7 +469,48 @@ def test_first_inline_plain_part_is_the_body(tmp_path: Path) -> None:
             "Content-Type: text/plain\n\nLater.",
         ),
     )
-    assert message.body == "The body."
+    assert message.body == "The body. Later."
+    assert authored(message) == ["The body. Later."]
+    notices = read_mailbox(tmp_path).notices  # the named part, the forward and the HTML
+    assert notices == ("messages with inline text that could not be read: 1",)
+
+
+def test_text_after_an_inline_image_is_read(tmp_path: Path) -> None:
+    image = "Content-Type: image/png\nContent-Disposition: inline\n\nx"
+    plain = "Content-Type: text/plain\n\n"
+    raw = multipart(plain + "Here is the proof.", image, plain + "The rush price is 42.")
+    assert read_one(tmp_path, raw).body == "Here is the proof. The rush price is 42."
+    assert read_mailbox(tmp_path).notices == ()
+
+
+def test_joined_parts_share_the_body_cap(tmp_path: Path) -> None:
+    plain = "Content-Type: text/plain\n\n"
+    (tmp_path / "a.eml").write_bytes(multipart(*[plain + "Some words. " * 2000] * 2))
+    result = read_mailbox(tmp_path)
+    assert 32_700 < len(result.messages[0].body) <= 32_768
+    assert result.notices == ("long messages cut short: 1",)
+
+
+def test_the_html_form_of_text_that_was_read_is_not_missing(tmp_path: Path) -> None:
+    plain, html = "Content-Type: text/plain\n\n", "Content-Type: text/html\n\n<p>Hi</p>"
+
+    def notices(first: str) -> tuple[str, ...]:
+        inner = f"--c\n{first}\n--c\n{html}\n--c--\n"
+        section = f"Content-Type: multipart/alternative; boundary=c\n\n{inner}"
+        (tmp_path / "a.eml").write_bytes(multipart(plain + "Top.", section))
+        return read_mailbox(tmp_path).notices
+
+    assert notices(plain + "Hi") == ()
+    assert notices(plain + " ") == ("messages with inline text that could not be read: 1",)
+
+
+@pytest.mark.parametrize("charset", ["no-such-charset", "utf-8"])
+def test_a_part_that_does_not_decode_is_counted(tmp_path: Path, charset: str) -> None:
+    extra = f"Content-Type: text/plain; charset={charset}\n"
+    raw = eml("", extra) + (b"caf\xe9" if charset == "utf-8" else b"cafe")
+    read_one(tmp_path, raw)
+    counted = "messages with inline text that could not be read: 1"
+    assert counted in read_mailbox(tmp_path).notices
 
 
 def test_html_only_message_is_kept_and_reported(tmp_path: Path) -> None:

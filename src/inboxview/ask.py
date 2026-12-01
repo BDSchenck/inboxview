@@ -26,18 +26,18 @@ from inboxview.claude import (
     prompt_text,
     schema,
 )
+from inboxview.mail import PartlyRead
 from inboxview.model import BackendError, Conversation, Message, normalize_text
 
 # The most mail in a prompt: 8 conversations of 12 messages, each 4,000 characters of its own, 800
 # quoted and 4 headers of 200, which is 537,600. JSON spells a character in at most 12 bytes.
 TOP = 8
-LISTED = 8  # letters in one line of what was not examined
+LISTED = 8  # letters in one line
 MAX_CLAIMS, MAX_CLAIM, MAX_QUESTION = 8, 400, 1_000
-REFUSAL = "not in this mailbox"
-UNKNOWN = "not found in the {read} conversations read, of {of} that share a word with the question"
+NONE_FOUND = "no answer found in the {read} conversations read, of {of}"
+NO_PROOF = "This is not proof that there is none: the search is by words, and it can miss."
 UNCHECKED = "an answer may be there, but it could not be checked"
 
-FEW = 8  # with fewer conversations than this, being in most of them says nothing about a word
 # Words that hold an English question together and are in most mail whatever it is about. "May" is
 # left out because it is a month. A word that could be the subject of a question does not belong.
 FUNCTION_WORDS = frozenset(
@@ -84,15 +84,8 @@ class Claim:
 @dataclass(frozen=True, slots=True)
 class Answer:
     claims: tuple[Claim, ...]
-    refused: bool
-    reason: str
-    unexamined: tuple[str, ...] = ()  # where an answer could still be, if it was refused
-    look_at: tuple[str, ...] = ()  # the letters to look at, if an answer could not be checked
-
-    @property
-    def settled(self) -> bool:
-        """Whether this is a checked answer or a checked absence, and not a search that failed."""
-        return not self.refused or self.reason == REFUSAL
+    reason: str = ""  # why there are no claims, if there are none
+    letters: tuple[str, ...] = ()  # then: those to look at, or those that were not read
 
 
 class QuestionTooLong(ValueError):
@@ -136,31 +129,14 @@ def _terms(question: str) -> list[str]:
     return sorted(terms)
 
 
-def _frequent(terms: Sequence[str], docs: Sequence[Counter[str]]) -> set[str]:
-    """The terms in more than half of the conversations, if there are enough to tell."""
-    if len(docs) < FEW:
-        return set()
-    return {t for t in terms if sum(t in d for d in docs) * 2 > len(docs)}
-
-
-def _docs(
-    conversations: Sequence[Conversation], words: Callable[[Message], list[str]]
-) -> list[Counter[str]]:
-    return [Counter(w for m in c.messages for w in words(m)) for c in conversations]
-
-
 def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
     """The best few of the conversations that share the question's words."""
     return _matching(_terms(question), conversations)[:TOP]
 
 
 def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Every conversation with a term in it, best first, by BM25 over all the terms.
-
-    Those with none but frequent terms come after all the others.
-    """
-    docs = _docs(conversations, _searched)
-    frequent = _frequent(terms, docs)
+    """Every conversation with a term in it, best first, by BM25 over all the terms."""
+    docs = [Counter(w for m in c.messages for w in _searched(m)) for c in conversations]
     average = sum(d.total() for d in docs) / len(docs) if docs else 0
     known = {term: sum(term in doc for doc in docs) for term in terms}
     ranked = []
@@ -173,8 +149,8 @@ def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> li
             rarity = math.log(1 + (len(docs) - known[term] + 0.5) / (known[term] + 0.5))
             length = 1.2 * (0.25 + 0.75 * doc.total() / average)
             value += rarity * doc[term] * 2.2 / (doc[term] + length)
-        ranked.append((words <= frequent, -value, index))
-    return [conversations[index] for _, _, index in sorted(ranked)]
+        ranked.append((-value, index))
+    return [conversations[index] for _, index in sorted(ranked)]
 
 
 def answer(
@@ -183,9 +159,8 @@ def answer(
     ask_model: AskModel,
     *,
     own: frozenset[str] = frozenset(),
-    unread: Sequence[str] = (),
 ) -> Answer:
-    """Claims, or a refusal. ``unread`` says what of the mailbox is not in the conversations."""
+    """Claims that were checked, or why there are none. It never says that something is absent."""
     question = normalize_text(question)
     if len(question) > MAX_QUESTION:
         raise QuestionTooLong(
@@ -198,10 +173,8 @@ def answer(
         )
     matching = _matching(terms, conversations)
     found = matching[:TOP]
-    hidden = _unsearched(frozenset(terms), conversations)
-    unknown = UNKNOWN.format(read=len(found), of=len(matching))
     if not found:
-        return _refusal(unknown, unread, hidden)
+        return _none([], conversations)
     ids: dict[str, Message] = {}
     described = []
     for conversation in found:
@@ -216,73 +189,47 @@ def answer(
     checked = [_claim(item, ids) for item in given[:MAX_CLAIMS]]
     claims = tuple(claim for claim in checked if claim is not None)
     if claims:
-        return Answer(claims, False, "")
-    unexamined = [*_left_out(matching, found), *unread]
-    # Only "no claims and nothing elsewhere" is the model finding nothing. A claim that failed its
-    # check may still be true, and what stands outside the authored words cannot be quoted at all.
+        return Answer(claims)
+    # A claim that failed its check may still be true, and what stands outside the authored words
+    # cannot be quoted at all.
     if given or reply.get("elsewhere") is not False:
-        return _refusal(unknown, unexamined, [*found, *(c for c in hidden if c not in found)])
-    return _refusal(unknown, unexamined, hidden)
+        return Answer((), UNCHECKED, tuple(c.letter for c in found))
+    return _none([c for c in found if _shown_whole(c)], [*matching, *conversations])
 
 
-def _refusal(unknown: str, unexamined: Sequence[str], look_at: Sequence[Conversation]) -> Answer:
-    """A fact is called absent only when the model saw every match whole and all mail was read."""
-    if look_at:
-        letters = tuple(c.letter for c in look_at)
-        return Answer((), True, UNCHECKED, tuple(unexamined), letters)
-    return Answer((), True, unknown if unexamined else REFUSAL, tuple(unexamined))
-
-
-def _unsearched(terms: frozenset[str], conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Conversations with a term that is only in what retrieval does not search."""
-    wanted = terms - {w for doc in _docs(conversations, _searched) for w in doc}
-    rest = _docs(conversations, _rest)
-    return [c for c, d in zip(conversations, rest, strict=True) if any(w in d for w in wanted)]
+def _none(read: Sequence[Conversation], everything: Sequence[Conversation]) -> Answer:
+    """No answer, with how much was read. The letters of the rest come in the order given."""
+    rest = {c.id: c.letter for c in everything}
+    total = len(rest)
+    for conversation in read:
+        del rest[conversation.id]
+    return Answer((), NONE_FOUND.format(read=len(read), of=total), tuple(rest.values()))
 
 
 def _searched(message: Message) -> list[str]:
     return _words(f"{message.subject} {message.from_header} {authored(message)}")
 
 
-def _rest(message: Message) -> list[str]:
-    """The words of its other addresses and of what it quotes."""
-    parts = [_history(message), message.to_header, message.cc_header, message.reply_to_header]
-    return [word for part in parts for word in _words(part)]
+def _shown_whole(conversation: Conversation) -> bool:
+    """Whether all its text was read and describe() cuts nothing, so that it counts as read."""
+    return len(conversation.messages) <= MAX_MESSAGES and all(
+        m.body
+        and not isinstance(m, PartlyRead)
+        and len(authored(m)) <= MAX_WROTE
+        and len(_history(m)) <= MAX_HISTORY
+        and all(
+            len(header) <= MAX_HEADER
+            for header in (m.subject, m.from_header, m.to_header, m.cc_header)
+        )
+        for m in conversation.messages
+    )
 
 
 def _history(message: Message) -> str:
     """What is in the body and is not the sender's own, put together as describe() does it."""
     ends = [0, *(s.end for s in message.authored)]
     starts = [*(s.start for s in message.authored), len(message.body)]
-    return " ".join(message.body[a:b] for a, b in zip(ends, starts, strict=True))
-
-
-def _headers(message: Message) -> tuple[str, ...]:
-    """The headers that describe() shows, and cuts at MAX_HEADER."""
-    return message.subject, message.from_header, message.to_header, message.cc_header
-
-
-def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[str]:
-    """What of the matching conversations was not shown to the model."""
-    rest = [c.letter for c in matching if c not in found]
-    older = [c.letter for c in found if len(c.messages) > MAX_MESSAGES]
-    long = [
-        c.letter
-        for c in found
-        if any(len(authored(m)) > MAX_WROTE for m in c.messages[-MAX_MESSAGES:])
-    ]
-    shown = [(c.letter, m) for c in found for m in c.messages[-MAX_MESSAGES:]]
-    headers = [x for x, m in shown if any(len(h) > MAX_HEADER for h in _headers(m))]
-    # The model sees the history after its spaces are collapsed.
-    history = [x for x, m in shown if len(normalize_text(_history(m))) > MAX_HISTORY]
-    named = (
-        ("other matching conversations", rest),
-        ("older messages in", older),
-        ("the end of long messages in", long),
-        ("the end of long headers in", list(dict.fromkeys(headers))),
-        ("the end of long quoted history in", list(dict.fromkeys(history))),
-    )
-    return [f"{what}: {listed(letters)}" for what, letters in named if letters]
+    return normalize_text(" ".join(message.body[a:b] for a, b in zip(ends, starts, strict=True)))
 
 
 def listed(letters: Sequence[str]) -> str:

@@ -19,14 +19,14 @@ from rich.text import Text
 
 from inboxview import __version__
 from inboxview.app import build_snapshot, triage
-from inboxview.ask import NoSearchableWords, answer, listed
+from inboxview.ask import NO_PROOF, UNCHECKED, NoSearchableWords, answer, listed
 from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev, play
-from inboxview.draft import UnclearRecipient, draft, outside, write_new
+from inboxview.draft import DraftRefused, UnclearRecipient, destination, draft, outside, write_new
 from inboxview.evaluate import evaluate_dev, load_cases, report
-from inboxview.mail import normalize_address
+from inboxview.mail import CUT, NO_TEXT, PART_UNREAD, normalize_address
 from inboxview.manager import launch
-from inboxview.model import Action, Entry, Message, Snapshot, snapshot_to_dict
+from inboxview.model import Action, Entry, Snapshot, snapshot_to_dict
 from inboxview.render import (
     list_lines,
     list_rows,
@@ -60,7 +60,7 @@ inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json | --watch]
        inboxview done LETTER
        inboxview show LETTER
        inboxview ask "QUESTION" [--backend claude|replay]
-       inboxview draft LETTER [--body TEXT] [--out PATH] [--backend claude|replay]
+       inboxview draft LETTER [--for ADDRESS] [--body TEXT] [--out PATH] [--backend claude|replay]
        inboxview manager [--no-split]
        inboxview --demo [--with-manager | --json]
        inboxview eval [--backend rules|claude|replay]
@@ -100,6 +100,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help=f"the Claude model (default {DEFAULT_MODEL})")
     parser.add_argument("--recordings", metavar="PATH", help="answers to replay or to add to")
     parser.add_argument("--limit", type=int, metavar="N", help="judge at most N (triage)")
+    parser.add_argument(
+        "--for", dest="to", metavar="ADDRESS", help="who the draft must be for, or none is made"
+    )
     parser.add_argument("--body", metavar="TEXT", help="your own words; asks no model (draft)")
     parser.add_argument("--out", metavar="PATH", help="a new file for the draft")
     parser.add_argument("--no-split", action="store_true", help="open no pane (manager)")
@@ -195,6 +198,8 @@ def _check_options(args: argparse.Namespace, command: str, parser: argparse.Argu
         parser.error("--limit goes with triage and is at least 1")
     if (args.body is not None or args.out) and command != "draft":
         parser.error("--body and --out go with draft")
+    if args.to is not None and command != "draft":
+        parser.error("--for goes with draft")
     if args.backend == "replay" and not args.recordings:
         parser.error("--backend replay needs --recordings PATH")
 
@@ -253,20 +258,23 @@ def _unread(shown: Snapshot) -> list[str]:
     unread = [f"files that could not be read: {shown.skipped}"] if shown.skipped else []
     if shown.incomplete:
         unread.append("part of this mailbox, which was not read")
-    partial = ("messages without readable plain text", "long messages cut short")
+    partial = (NO_TEXT, PART_UNREAD, CUT)
     return unread + [notice for notice in shown.notices if notice.startswith(partial)]
 
 
 def _ask(
     question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]
 ) -> tuple[str, int]:
-    """What to print, and the exit code: 3 if the question was not settled either way."""
-    conversations = [e.conversation for e in shown.entries]
-    found = answer(question, conversations, backend.raw, own=own, unread=_unread(shown))
-    if found.refused:
-        missing = [f"  not examined: {safe(each)}" for each in found.unexamined]
-        look = f"; look at {listed(found.look_at)}" if found.look_at else ""
-        return "\n".join([found.reason + look, *missing]), 0 if found.settled else 3
+    """What to print, and the exit code: 0 for checked claims, and 3 without any."""
+    found = answer(question, [e.conversation for e in shown.entries], backend.raw, own=own)
+    if not found.claims:
+        if found.reason == UNCHECKED:
+            return f"{found.reason}; look at {listed(found.letters)}", 3
+        lines = [found.reason]
+        if found.letters:
+            lines.append(f"  not read: {listed(found.letters)}")
+        lines += [f"  not read: {safe(each)}" for each in _unread(shown)]
+        return "\n".join([*lines, NO_PROOF]), 3
     lines = []
     for claim in found.claims:
         sent = claim.message.sent_at
@@ -276,15 +284,34 @@ def _ask(
     return "\n".join(lines), 0
 
 
-def _candidates(letter: str, messages: Sequence[Message]) -> str:
+def _candidates(letter: str, refused: UnclearRecipient) -> str:
     """Why there is no draft, and the people it could have been for."""
-    lines = [f"inboxview: no draft for {letter}: more than one person could be meant"]
-    for message in messages:
+    lines = [f"inboxview: no draft for {letter}: {safe(str(refused))}"]
+    for message in refused.candidates:
         sent = message.sent_at
         when = f"{sent.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if sent else "undated"
         who = safe(message.from_header) or "unknown sender"
         lines.append(f"  {who}  {when}  {safe(message.subject) or '(no subject)'}")
     return "\n".join([*lines, "write to the one you mean yourself"])
+
+
+def _gap(shown: Snapshot) -> str:
+    """Why this read cannot be drafted from: a message that is missing could change who is meant."""
+    if not shown.skipped and not shown.incomplete:
+        return ""
+    reasons = [n for n in shown.notices if n.startswith(("files ", "mailbox not read"))]
+    return ": ".join(["the mailbox could not be read completely", *reasons])
+
+
+def _would_go_to(entry: Entry, own: frozenset[str], gap: str) -> str:
+    """What explain says of a draft, on the same grounds that draft goes by."""
+    try:
+        if gap:
+            raise DraftRefused(gap)
+        to = ", ".join(destination(entry, own)[1])
+    except DraftRefused as refused:
+        return f"no draft would be made: {safe(str(refused))}"
+    return f"a draft would go to: {safe(to)}"
 
 
 def _run(
@@ -316,6 +343,11 @@ def _run(
     # The demo gives its own state, and then the options are its own too.
     if os.environ.get("INBOXVIEW_LOCKED", "").strip() == "1" and given.state_home is None:
         _check_locked(args, parser)
+        if command == "draft" and args.to is None:
+            parser.error(
+                "INBOXVIEW_LOCKED is set, so draft needs --for ADDRESS: the address that explain "
+                "says a draft would go to"
+            )
 
     if command == "eval":
         # Its mail is synthetic, but the recordings must not land in a mailbox that is the user's.
@@ -398,17 +430,16 @@ def _run(
             assert judge is not None and entry is not None
             if joined:  # stdout is the draft and nothing else
                 print(f"inboxview: {joined}", file=sys.stderr)
+            if gap := _gap(snapshot):
+                return _error(f"no draft for {letter}: {gap}", 1)
             out = Path(args.out) if args.out else None
             if out is not None and os.path.lexists(outside(out, root)):
                 return _error("that file already exists", 1)
             try:
-                made = draft(entry, own, judge.raw, args.body)
+                made = draft(entry, own, judge.raw, args.body, args.to)
             except UnclearRecipient as error:
-                print(_candidates(letter, error.candidates), file=sys.stderr)
+                print(_candidates(letter, error), file=sys.stderr)
                 return 2
-            if snapshot.skipped or snapshot.incomplete:
-                gap = "the mailbox could not be read completely, so newer mail may be missing"
-                print(f"inboxview: {gap}", file=sys.stderr)
             if made.note:
                 print(f"inboxview: {made.note}", file=sys.stderr)
             text = made.text()
@@ -433,6 +464,7 @@ def _run(
         if joined:
             console.print(joined)
         console.print(render_explanation(entry, width=console.width))
+        console.print(Text(f"\n{_would_go_to(entry, own, _gap(snapshot))}"), soft_wrap=True)
     elif action:
         section = "NEEDS YOU" if command == "show" else "CLEARED"
         prefix = f"{joined}. " if joined else ""

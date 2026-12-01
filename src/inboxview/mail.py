@@ -9,6 +9,8 @@ import stat
 import stringprep
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import message_from_bytes
 from email.headerregistry import HeaderRegistry
@@ -28,6 +30,7 @@ MAX_HEADER_BYTES = 64 * 1024
 MAX_HEADERS = 200
 # The stdlib's structured header parser is quadratic: 64 KiB of commas takes 14 seconds.
 MAX_HEADER_VALUE = 16 * 1024
+MAX_COMMENT_DEPTH = 100
 MAX_PARTS = 64
 MAX_DEPTH = 12
 MAX_BODY = 32_768
@@ -37,8 +40,9 @@ MAX_DASH_LINES = 1024
 
 _UNIQUE = ("from", "reply-to", "message-id", "in-reply-to", "references", "date", "subject")
 _LINK_TOKEN = re.compile(r"<([^<>\s]+)>")
-_LOCAL = re.compile(r"[^\s@<>(),:;\\\"\[\]]+")
-_DOMAIN = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+_ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LOCAL = re.compile(rf"{_ATEXT}(?:\.{_ATEXT})*")
+_DOMAIN = re.compile(r"[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})*")
 _CONTAINER = re.compile(rb"(?:multipart|message)\s*/", re.IGNORECASE)
 _SEPARATOR = re.compile(
     r"-{2,}\s*(original message|forwarded message|forwarded by\b.*)\s*-*|begin forwarded message:",
@@ -46,10 +50,21 @@ _SEPARATOR = re.compile(
 )
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*(?=\s)")
 _REGISTRY = HeaderRegistry()
+# What of a message is not used, as the notices say it. The first three are about its text.
+NO_TEXT = "messages without readable plain text"
+PART_UNREAD = "messages with inline text that could not be read"
+CUT = "long messages cut short"
+REFUSED = "messages with an address not used, its domain does not convert exactly"
+ILL_FORMED = "messages with an address header not used, it is not well formed"
 # What reply_to_header says of a Reply-To that is there and empty. An absent one is "".
 EMPTY_REPLY_TO = "<>"
 # Scripts whose letters can pass for one another's.
 _ALIKE = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
+
+
+@dataclass(frozen=True, slots=True)
+class PartlyRead(Message):
+    """A message with inline text that could not be read."""
 
 
 class _Skip(Exception):
@@ -64,10 +79,15 @@ class _Found(NamedTuple):
     addresses: tuple[str, ...]
     clean: bool  # the whole value was well formed
     refused: str  # why an address in it is not used, if one is not
+    doubtful: bool = False  # an unquoted name in it looks like an address
 
     def all_or_none(self) -> tuple[str, ...]:
         """For a header that says who to write to: part of it would be a choice they did not make."""
         return () if self.refused else self.addresses
+
+
+class _NotUnderstood(ValueError):
+    """The address header is not one that this parser can read in only one way."""
 
 
 class _Policy(EmailPolicy):
@@ -91,8 +111,7 @@ def read_mailbox(root: Path) -> ReadResult:
 
     messages: dict[str, Message] = {}
     skipped: Counter[str] = Counter()
-    truncated: set[str] = set()
-    refused: set[str] = set()
+    gaps: dict[str, tuple[str, ...]] = {}
     examined = 0
     remaining = MAX_TOTAL_BYTES
     for name in names[:MAX_FILES]:
@@ -104,7 +123,7 @@ def read_mailbox(root: Path) -> ReadResult:
             remaining -= min(len(raw), limit)
             if len(raw) > limit:
                 raise _Skip("too large")
-            message, cut, unused = _parse(raw)
+            message, unused = _parse(raw)
         except _Skip as skip:
             skipped[str(skip)] += 1
         except OSError:
@@ -113,10 +132,7 @@ def read_mailbox(root: Path) -> ReadResult:
             skipped["malformed"] += 1
         else:
             messages[message.id] = message
-            if cut:
-                truncated.add(message.id)
-            if unused:
-                refused.add(message.id)
+            gaps[message.id] = unused
         examined += 1
 
     unexamined = len(names) - examined
@@ -127,17 +143,9 @@ def read_mailbox(root: Path) -> ReadResult:
         reasons = ", ".join(f"{count} {reason}" for reason, count in sorted(skipped.items()))
         notices.append(f"files skipped: {reasons}")
     mids = Counter(m.mid for m in messages.values() if m.mid)
-    for text, count in (
-        ("messages without readable plain text", sum(not m.body for m in messages.values())),
-        ("long messages cut short", len(truncated)),
-        (
-            "messages with an address not used, its domain does not convert exactly",
-            len(refused),
-        ),
-        ("Message-IDs used by different messages, not linked", sum(n > 1 for n in mids.values())),
-    ):
-        if count:
-            notices.append(f"{text}: {count}")
+    counts = Counter(gap for unused in gaps.values() for gap in unused)
+    counts["Message-IDs used by different messages, not linked"] = sum(n > 1 for n in mids.values())
+    notices += [f"{text}: {count}" for text, count in counts.items() if count]
     ordered = tuple(messages[key] for key in sorted(messages))
     return ReadResult(ordered, skipped.total(), unexamined > 0, tuple(notices))
 
@@ -145,12 +153,12 @@ def read_mailbox(root: Path) -> ReadResult:
 def normalize_address(value: str) -> str:
     """The one address in value, with its domain in lower-case IDNA. ValueError otherwise."""
     try:
-        found = _addresses(value)
-    except Exception:  # As in read_mailbox.
+        found = read_addresses(value)
+    except _Skip:
         found = _Found((), False, "")
     if found.refused:
         raise ValueError(found.refused)
-    if not found.clean or not value.isprintable() or len(found.addresses) != 1:
+    if not found.clean or found.doubtful or not value.isprintable() or len(found.addresses) != 1:
         raise ValueError("not a single email address")
     return found.addresses[0]
 
@@ -195,8 +203,8 @@ def _read_file(path: Path, limit: int) -> bytes:
         return file.read(limit + 1)
 
 
-def _parse(raw: bytes) -> tuple[Message, bool, bool]:
-    """The message, whether its body was cut, and whether an address in it was refused."""
+def _parse(raw: bytes) -> tuple[Message, tuple[str, ...]]:
+    """The message, and what of it is not used, in the words of the notices."""
     _precheck(raw)
     parsed = message_from_bytes(raw, policy=_POLICY)
     headers: dict[str, list[str]] = {}
@@ -215,8 +223,8 @@ def _parse(raw: bytes) -> tuple[Message, bool, bool]:
 
     if not any(every(name) for name in ("from", "to", "cc", "subject")):
         raise _Skip("malformed")
-    from_, reply_to = _addresses(first("from")), _addresses(first("reply-to"))
-    to, cc = _addresses(every("to")), _addresses(every("cc"))
+    from_, reply_to = read_addresses(first("from")), read_addresses(first("reply-to"))
+    to, cc = read_addresses(every("to")), read_addresses(every("cc"))
     senders = from_.all_or_none()
     reply_to_header = _decode_header(first("reply-to"))
     if "reply-to" in headers:
@@ -226,9 +234,19 @@ def _parse(raw: bytes) -> tuple[Message, bool, bool]:
     if _LINK_TOKEN.sub("", in_reply_to).strip():
         # The old "message of Monday from <address>" form names a person, not a message.
         in_reply_to = ""
-    body, authored, cut = _canonical_body(_plain_text(parsed))
+    text, missing = _plain_text(parsed)
+    body, authored, cut = _canonical_body(text)
+    read = (from_, reply_to, to, cc)
+    gaps = {
+        NO_TEXT: not body,
+        PART_UNREAD: bool(body) and missing,
+        CUT: cut,
+        REFUSED: any(found.refused for found in read),
+        ILL_FORMED: not all(found.clean for found in read),
+    }
+    kind = PartlyRead if missing else Message
     return (
-        Message(
+        kind(
             id="sha256:" + hashlib.sha256(raw).hexdigest(),
             mid=_link(mids[0]) if len(mids) == 1 else None,
             references=tuple(map(_link, _LINK_TOKEN.findall(first("references")))),
@@ -251,8 +269,7 @@ def _parse(raw: bytes) -> tuple[Message, bool, bool]:
             body=body,
             authored=authored,
         ),
-        cut,
-        any(found.refused for found in (from_, reply_to, to, cc)),
+        tuple(gap for gap, there in gaps.items() if there),
     )
 
 
@@ -295,42 +312,138 @@ def _decode_header(value: str) -> str:
     return normalize_text(_scrub(str(_REGISTRY("subject", value))))
 
 
-def _addresses(value: str) -> _Found:
-    """Addresses in header order."""
+def read_addresses(value: str) -> _Found:
+    """The addresses of a From, Reply-To, To or Cc value in order, or none of them.
+
+    The stdlib's parsers read "boss@own.example <x@other.example>" differently from one Python to
+    the next, so none of them has a say here. The value is the raw one: an encoded word is a name
+    or a part of one, and decoding it cannot add an address or a comma.
+    """
     if len(value) > MAX_HEADER_VALUE:
         raise _Skip("over limits")
-    refused = ""
-
-    def usable(local: str, domain: str) -> str | None:
-        nonlocal refused
-        try:
-            return _address(local, domain)
-        except _DomainRefused as error:
-            refused = refused or str(error)
-            return ""  # Not used, but not a sign that the header is malformed either.
-
-    parsed: Any = _REGISTRY("to", value)
-    found = [usable(item.username, item.domain) for item in parsed.addresses]
-    clean = None not in found
-    if not clean:
-        # "boss@own.example <x@other.example>" parses as the boss. Believe the brackets.
-        bracketed = [usable(*token.rpartition("@")[::2]) for token in _LINK_TOKEN.findall(value)]
-        alone = len(bracketed) == 1 and value.endswith(">")
-        found = bracketed if alone else found + bracketed
-    return _Found(tuple(dict.fromkeys(item for item in found if item)), clean, refused)
+    addresses: list[str] = []
+    refused, doubtful = "", False
+    try:
+        for local, domain, name in _mailboxes(value):
+            doubtful = doubtful or "@" in name
+            try:
+                addresses.append(_address(local, domain))
+            except _DomainRefused as error:
+                # Not used, but not a sign that the header is malformed either.
+                refused = refused or str(error)
+    except _NotUnderstood:
+        return _Found((), False, "")
+    return _Found(tuple(dict.fromkeys(addresses)), True, refused, doubtful)
 
 
-def _address(local: str, domain: str) -> str | None:
-    if not _LOCAL.fullmatch(local) or not local.isprintable() or len(domain) > 253:
-        return None
+def _mailboxes(value: str) -> list[tuple[str, str, str]]:
+    """Each address of a list: what is before its @, what is after, and the unquoted name."""
+    found: list[tuple[str, str, str]] = []
+    element: list[tuple[str, str]] = []
+    group = closed = False
+    for kind, text in [*_tokens(value), (",", "")]:
+        if kind == ":":
+            # A group is a name and a colon, and holds no other group.
+            if group or closed or not element or any(k == "<" for k, _ in element):
+                raise _NotUnderstood
+            group, element = True, []
+        elif kind in (",", ";"):
+            if kind == ";" and not group:
+                raise _NotUnderstood
+            if element:
+                found.append(_mailbox(element))
+            element, closed = [], kind == ";"
+            group = group and not closed
+        elif closed:  # only a comma may follow a group's semicolon
+            raise _NotUnderstood
+        else:
+            element.append((kind, text))
+    if group:
+        raise _NotUnderstood
+    return found
+
+
+def _mailbox(element: list[tuple[str, str]]) -> tuple[str, str, str]:
+    """The address is in the one pair of brackets, which is last, or is the only word there."""
+    kind, text = element[-1]
+    brackets = sum(k == "<" for k, _ in element)
+    alone = kind == "word" and len(element) == 1
+    if not (alone or (kind == "<" and brackets == 1)):
+        raise _NotUnderstood
+    local, _, domain = text.rpartition("@")
+    return local, domain, " ".join(t for k, t in element[:-1] if k == "word")
+
+
+def _tokens(value: str) -> Iterator[tuple[str, str]]:
+    """Words, quoted strings, bracketed text and separators. Comments and spaces end a word."""
+    i = 0
+    while i < len(value):
+        char = value[i]
+        if char in " \t":
+            i += 1
+        elif char in ",;:":
+            yield char, ""
+            i += 1
+        elif char == "<":
+            end = value.find(">", i)
+            if end < 0:
+                raise _NotUnderstood
+            yield "<", value[i + 1 : end].strip(" \t")
+            i = end + 1
+        elif char == '"':
+            end = _closing(value, i, "", '"')
+            yield "quoted", value[i + 1 : end - 1]
+            i = end
+        elif char == "(":
+            i = _closing(value, i, "(", ")")
+        else:
+            start = i
+            while i < len(value) and value[i] not in ' \t,;:<"(':
+                if value[i] in ")>[]\\" or _is_control(value[i]):
+                    raise _NotUnderstood
+                i += 1
+            yield "word", value[start:i]
+
+
+def _closing(value: str, i: int, opening: str, closing: str) -> int:
+    """Where the quoted string or comment that starts at i is over. A backslash hides a character."""
+    depth = 1
+    while depth:
+        i += 1
+        if i < len(value) and value[i] == "\\":
+            i += 1
+            hidden = True
+        else:
+            hidden = False
+        if i >= len(value) or _is_control(value[i]):
+            raise _NotUnderstood
+        if hidden:
+            continue
+        if value[i] == closing:
+            depth -= 1
+        elif value[i] == opening:
+            depth += 1
+            if depth > MAX_COMMENT_DEPTH:
+                raise _Skip("over limits")
+    return i + 1
+
+
+def _is_control(char: str) -> bool:
+    return char != "\t" and (char < " " or "\x7f" <= char <= "\x9f" or char in "  ")
+
+
+def _address(local: str, domain: str) -> str:
+    """The address, if it is one in every Python: no Unicode table has a say in the local part."""
+    # An encoded word is not allowed in an address, and a reader may decode it into another one.
+    if not _LOCAL.fullmatch(local) or "=?" in local or len(domain) > 253:
+        raise _NotUnderstood
     if not domain.isascii():
         domain = _ascii_domain(domain)
-    try:
-        # ASCII, an xn-- name included, is only checked: nothing in it is converted.
-        domain = domain.encode("idna").decode("ascii").lower()
-    except UnicodeError:
-        return None
-    return f"{local}@{domain}" if _DOMAIN.fullmatch(domain) else None
+    # ASCII, an xn-- name included, is only checked: nothing in it is converted.
+    domain = domain.lower()
+    if not _DOMAIN.fullmatch(domain):
+        raise _NotUnderstood
+    return f"{local}@{domain}"
 
 
 def _ascii_domain(domain: str) -> str:
@@ -361,36 +474,61 @@ def _ascii_domain(domain: str) -> str:
     return converted
 
 
-def _plain_text(root: RawMessage) -> str:
-    """The first nonblank inline text/plain part, ignoring attached messages."""
-    text, parts = "", 0
-    stack: list[tuple[Any, int, bool]] = [(root, 1, True)]
+def _plain_text(root: RawMessage) -> tuple[str, bool]:
+    """All inline text/plain parts in order, and whether inline text is missing from them.
+
+    Attachments are not inline. The HTML form of a plain part that was read is not missing.
+    """
+    texts: list[str] = []
+    parts, missing = 0, False
+    stack: list[tuple[Any, int, bool, bool]] = [(root, 1, True, False)]
     while stack:
-        part, depth, eligible = stack.pop()
+        part, depth, eligible, covered = stack.pop()
         parts += 1
         if parts > MAX_PARTS or depth > MAX_DEPTH:
             raise _Skip("over limits")
         eligible = eligible and part.get_content_disposition() != "attachment"
+        kind = part.get_content_type()
         if part.is_multipart():
             inline = eligible and part.get_content_maintype() == "multipart"
-            stack += [(child, depth + 1, inline) for child in reversed(part.get_payload())]
-        elif eligible and not text and part.get_content_type() == "text/plain":
-            if part.get_filename() is None:
-                text = _decode_part(part)
-    return text
+            missing = missing or (eligible and not inline)
+            children = part.get_payload()
+            if kind == "multipart/alternative":
+                covered = covered or any(_is_plain(c) and _decode_part(c)[0] for c in children)
+            stack += [(child, depth + 1, inline, covered) for child in reversed(children)]
+        elif eligible and _is_plain(part):
+            text, exact = _decode_part(part)
+            missing = missing or not exact
+            if text:
+                texts.append(text)
+        elif eligible and part.get_content_maintype() == "text":
+            missing = missing or kind != "text/html" or not covered
+    return "\n".join(texts), missing
 
 
-def _decode_part(part: Any) -> str:
-    data: bytes = part.get_payload(decode=True)
+def _is_plain(part: Any) -> bool:
+    """Whether this is text/plain to be shown in the message, rather than a file sent with it."""
+    inline = part.get_content_disposition() != "attachment" and part.get_filename() is None
+    return inline and part.get_content_type() == "text/plain"
+
+
+def _decode_part(part: Any) -> tuple[str, bool]:
+    """The text of a part, "" if it is blank, and whether all of it could be decoded."""
+    data: Any = part.get_payload(decode=True)
+    if not isinstance(data, bytes):
+        return "", False
     charset = str(part.get_param("charset", "utf-8"))
     if charset.lower() in ("us-ascii", "ascii", "punycode", "idna"):
         # ASCII mail often is not; the other two are quadratic and not mail charsets.
         charset = "utf-8"
+    known = True
     try:
         text = data.decode(charset, "replace")
     except (LookupError, ValueError):
         text = data.decode("utf-8", "replace")
-    return _scrub(text) if text.strip() else ""
+        known = False
+    text = _scrub(text)
+    return (text if text.strip() else ""), known and "�" not in text
 
 
 def _canonical_body(text: str) -> tuple[str, tuple[Span, ...], bool]:

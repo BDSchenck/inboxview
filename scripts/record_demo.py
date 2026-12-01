@@ -57,6 +57,7 @@ STORY = (
     "inboxview explain b",
     "needs a decision from you",
     "Do you want to proceed?",
+    "inboxview draft b --for",
     "To: lucia@inkwellprint.example",
     "It was not sent",
     "inboxview done b",

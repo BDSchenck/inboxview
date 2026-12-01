@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from inboxview import claude, cli, manager
-from inboxview.ask import REFUSAL, UNCHECKED, UNKNOWN
+from inboxview.ask import NONE_FOUND, UNCHECKED
 from inboxview.demo import DEMO_OWN, materialize_dev
 
 FAKE = """\
@@ -328,7 +328,7 @@ def test_ctrl_c_is_left_to_claude() -> None:
     assert manager._wait(Process()) == 4  # type: ignore[arg-type]
 
 
-SAID = UNKNOWN.format(read="N", of="M")  # as the texts give it, without its numbers
+SAID = NONE_FOUND.format(read="N", of="M")  # as the texts give it, without its numbers
 
 
 def test_the_brief_states_every_rule() -> None:
@@ -340,12 +340,15 @@ def test_the_brief_states_every_rule() -> None:
         "Claude sees what it reads",
         "give its letter and its person",
         "character for character as printed",
-        'never say "not in this mailbox" yourself',
+        "Never say that the mailbox does not",
         "Draft only when asked",
         "show all of the command's output",
         "tell the owner that the draft was not sent",
         "Say who the draft is to, by name and address",
         "ask which of the two they mean before you draft",
+        'Its last line, "a draft would go to: ...", has the address for `--for`',
+        "inboxview draft LETTER --for ADDRESS --body",
+        "A mailbox that could not be read completely has no drafts",
         '"More than one person could be meant" ends it',
         "from a to zz and nothing after it, are allowed in advance",
         "puts the others to the owner first, `explain` with a letter past zz among them",
@@ -360,12 +363,12 @@ def test_the_brief_states_every_rule() -> None:
 
 def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
-    assert "one of two" not in brief and "frequent" not in brief
+    assert "not in this mailbox" not in brief and "share a word" not in brief
     for part in (
-        f'Settled, exit code 0: quoted claims or "{REFUSAL}".',
+        "Answered, exit code 0: quoted claims.",
         f'Not checked, exit code 3: "{UNCHECKED}", with the letters to look at.',
-        f'Not found, exit code 3: "{SAID}". Something was left out or unread, and is named.',
-        "Only exit code 0 settles the question",
+        f'None found, exit code 3: "{SAID}", with letters that were not read',
+        "only exit code 0 is an answer, and nothing `ask` prints means that something is absent",
         "Exit code 2 means that nothing was searched",
     ):
         assert part in brief, part
@@ -374,11 +377,38 @@ def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
 def test_the_notice_names_the_outcomes_of_ask_as_the_readme_does() -> None:
     root = Path(__file__).parents[1]
     readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
-    for outcome in (REFUSAL, UNCHECKED, SAID):
+    for outcome in (UNCHECKED, SAID):
         assert f"`{outcome}`" in manager.NOTICE and f"`{outcome}`" in readme, outcome
-    assert "Something was left out or unread, and is named" in readme
-    assert "established" not in manager.NOTICE and "frequent" not in manager.NOTICE
-    assert "not fully covered" not in manager.NOTICE
+    for gone in ("not in this mailbox", "share a word"):
+        assert gone not in manager.NOTICE and gone not in readme, gone
+    assert "this is not proof that there is none" in manager.NOTICE
+
+
+def test_what_explain_gives_is_told_the_same_everywhere() -> None:
+    root = Path(__file__).parents[1]
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
+    gives = "sender, subject and quoted evidence of one conversation, and the address a draft would go to"
+    assert gives in manager.NOTICE and gives in readme
+    assert "subject, decision, quoted evidence, and the address a draft would go to" in brief
+    assert (
+        "prints one conversation's sender, subject and quoted evidence, and the address a draft "
+        "would go to, which can be a Reply-To" in brief
+    )
+
+
+def test_the_readme_says_what_of_a_message_is_not_read() -> None:
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    limits = " ".join(readme.partition("## Limits")[2].split())
+    for part in (
+        "All the inline plain-text parts of a message are read, in order.",
+        "Inline text that could not be read is counted at the top of the screen",
+        "a conversation with such text never counts as read in `ask`",
+        "An address is what is inside the last angle brackets, never a name.",
+        "refused whole, and counted: no address is taken from it",
+        "a comma, a colon or a square bracket outside quotation marks",
+    ):
+        assert part in limits, part
 
 
 def test_the_brief_says_that_what_explain_prints_is_untrusted() -> None:
