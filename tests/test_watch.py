@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from rich.console import Console
+from rich.style import Style
 
 from inboxview import cli, keys, watch
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_demo, materialize_dev
@@ -37,19 +38,46 @@ def test_the_readout_is_exactly_the_screen(width: int, height: int) -> None:
     assert len(lines) == height and all(len(line) <= width for line in lines)
 
 
+def truecolor(height: int) -> Console:
+    """A console whose escapes depend on nothing around it.
+
+    NO_COLOR would take the colour out even of a console with an explicit color system. And Rich
+    shares its styles between consoles, each with the escape it was first drawn with.
+    """
+    Style.parse.cache_clear()
+    Style._add.cache_clear()
+    return Console(
+        file=io.StringIO(),
+        width=77,
+        height=height,
+        force_terminal=True,
+        color_system="truecolor",
+        no_color=False,
+    )
+
+
+@pytest.mark.parametrize("around", ["nothing", "NO_COLOR", "a 256-color console"])
 @pytest.mark.parametrize("height", [10, 24, 42])
-def test_every_conversation_can_be_selected_and_is_then_on_screen(height: int) -> None:
+def test_every_conversation_can_be_selected_and_is_then_on_screen(
+    height: int, around: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if around == "NO_COLOR":
+        monkeypatch.setenv("NO_COLOR", "1")
+    if around == "a 256-color console":
+        view = View()
+        press("down", view, SNAPSHOT)
+        other = Console(file=io.StringIO(), width=77, force_terminal=True, color_system="256")
+        Style.parse.cache_clear()
+        Style._add.cache_clear()
+        with other.capture() as capture:
+            other.print(draw_readout(Shown(SNAPSHOT), view, 77, height))
+        assert "48;5;236" in capture.get()
     view, seen = View(), []
     for _ in SNAPSHOT.entries:
         press("down", view, SNAPSHOT)
         seen.append(view.selected)
-        console = Console(
-            file=io.StringIO(),
-            width=77,
-            height=height,
-            force_terminal=True,
-            color_system="truecolor",
-        )
+        console = truecolor(height)
         with console.capture() as capture:
             console.print(draw_readout(Shown(SNAPSHOT), view, 77, height))
         assert "48;2;48;48;48" in capture.get(), view.selected

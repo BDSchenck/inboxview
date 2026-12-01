@@ -12,6 +12,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, get_args
@@ -97,6 +98,13 @@ class UsageLimit(BackendError):
     """The account is over its limit: asking again now cannot help."""
 
 
+@dataclass(frozen=True, slots=True)
+class Judged(Decision):
+    """A model's decision, with what of the conversation the model was not shown."""
+
+    cut: tuple[str, ...]
+
+
 class ModelBackend(ABC):
     """Everything about judging with a model except how it is reached."""
 
@@ -108,7 +116,7 @@ class ModelBackend(ABC):
         """The model's JSON answer, unchecked. BackendError if there is none."""
 
     def judge(self, conversation: Conversation, *, own: frozenset[str]) -> Decision:
-        data, ids = describe(conversation.messages, own)
+        data, ids, cut = _describe(conversation.messages, own, 1)
         answer = self.raw(JUDGE_SYSTEM, JUDGE_SCHEMA, prompt_text(data))
         kind, message = answer.get("kind"), answer.get("message")
         if kind not in KINDS:
@@ -120,7 +128,8 @@ class ModelBackend(ABC):
             raise BackendError("the quote is not in what that message's sender wrote")
         # Both booleans are placeholders. state._accept keeps the pair the rules decided, and refuses
         # to clear a conversation that they protect.
-        return Decision(kind, "claude", _REASONS[KINDS.index(kind)], (evidence,), False, False)
+        reason = _REASONS[KINDS.index(kind)]
+        return Judged(kind, "claude", reason, (evidence,), False, False, cut)
 
 
 def is_own(message: Message, own: frozenset[str]) -> bool:
@@ -135,6 +144,23 @@ def describe(
     messages: Sequence[Message], own: frozenset[str], first: int = 1
 ) -> tuple[dict[str, Any], dict[str, Message]]:
     """A conversation as the model sees it, bounded, and which message each made-up id means."""
+    data, ids, _ = _describe(messages, own, first)
+    return data, ids
+
+
+def _describe(
+    messages: Sequence[Message], own: frozenset[str], first: int
+) -> tuple[dict[str, Any], dict[str, Message], tuple[str, ...]]:
+    """The same, and what the bounds kept from the model. Every cut is made and noted here."""
+    cut: list[str] = []
+
+    def bounded(text: str, limit: int, what: str) -> str:
+        if len(text) > limit:
+            cut.append(f"the end of {what}")
+        return text[:limit]
+
+    if len(messages) > MAX_MESSAGES:
+        cut.append("older messages")
     kept = messages[-MAX_MESSAGES:]
     ids = dict(zip(message_ids(len(kept), first), kept, strict=True))
     described = []
@@ -142,19 +168,24 @@ def describe(
         ends = [0, *(s.end for s in m.authored)]
         starts = [*(s.start for s in m.authored), len(m.body)]
         history = " ".join(m.body[a:b] for a, b in zip(ends, starts, strict=True))
+        headers = {f: getattr(m, f"{f}_header") for f in ("from", "to", "cc")}
+        long = "a long header"
         described.append(
             {
                 "id": key,
                 "date": f"{m.sent_at:%Y-%m-%d %H:%M %z}" if m.sent_at else "unknown",
-                **{f: getattr(m, f"{f}_header")[:MAX_HEADER] for f in ("from", "to", "cc")},
+                **{f: bounded(text, MAX_HEADER, long) for f, text in headers.items()},
                 "yours": is_own(m, own),
-                "subject": m.subject[:MAX_HEADER],
+                "subject": bounded(m.subject, MAX_HEADER, long),
                 "automatic": bool(m.auto_submitted or m.list_id or m.precedence),
-                "wrote": authored(m)[:MAX_WROTE],
-                "quoted_history": normalize_text(history)[:MAX_HISTORY],
+                "wrote": bounded(authored(m), MAX_WROTE, "a long message"),
+                "quoted_history": bounded(
+                    normalize_text(history), MAX_HISTORY, "long quoted history"
+                ),
             }
         )
-    return {"older_messages_left_out": len(messages) - len(kept), "messages": described}, ids
+    data = {"older_messages_left_out": len(messages) - len(kept), "messages": described}
+    return data, ids, tuple(dict.fromkeys(cut))
 
 
 # A JSON reader turns these back into angle brackets. Until then no tag can be spelled in mail.

@@ -35,6 +35,7 @@ from inboxview.claude import (
 )
 from inboxview.draft import DRAFT_SCHEMA, DRAFT_SYSTEM
 from inboxview.model import BackendError, Conversation, Entry, Message, Span, validate_evidence
+from inboxview.replay import RecordingBackend, ReplayBackend
 
 ME = "sam@paperworks.example"
 OWN = frozenset({ME})
@@ -865,6 +866,121 @@ def test_a_plain_look_and_rules_triage_never_ask_claude(run: Any) -> None:
 def test_options_that_would_be_ignored_are_usage_errors(run: Any, argv: tuple[str, ...]) -> None:
     code, out, err = run(None, *argv)
     assert (code, out) == (2, "") and err
+
+
+# A judgement on part of a conversation
+
+LONG = "The press ran well today. " * 180 + "Please approve the proof."
+UPDATE = {"kind": "fyi", "quote": "The press ran well today.", "message": "m1"}
+CUT = "the end of a long message"
+
+
+def put(box: Box, body: str = LONG, name: str = "long") -> None:
+    for path in box.root.iterdir():
+        path.unlink()
+    box.add(name, body, 15)
+
+
+def only(snapshot: Any) -> Any:
+    (entry,) = snapshot.entries
+    return entry.decision
+
+
+def test_a_request_after_the_cap_stays_in_needs_you(box: Box) -> None:
+    put(box)
+    fake = Fake(UPDATE)
+    snapshot = box.triage(fake).snapshot
+    assert "approve" not in json.loads(fake.prompts[0])["messages"][0]["wrote"]
+    assert (only(snapshot).kind, only(snapshot).actor) == ("decide", "rules")
+    assert not only(snapshot).protected
+    expected = f"kept the rules' answer (claude: {state.PARTLY_SEEN}: {CUT})"
+    assert any(expected in n for n in snapshot.notices)
+    assert only(box.look()).kind == "decide"
+
+
+def test_the_same_request_within_the_cap_may_be_cleared_and_stays_so(box: Box) -> None:
+    put(box, "The press ran well today. Please approve the proof.")
+    assert only(box.triage(Fake(UPDATE)).snapshot).kind == "fyi"
+    assert (only(box.look()).kind, only(box.look()).actor) == ("fyi", "claude")
+
+
+def test_a_judgement_on_part_may_raise_and_may_change_the_class(box: Box) -> None:
+    put(box)
+    kept = only(box.triage(Fake({**UPDATE, "kind": "reply"})).snapshot)
+    assert (kept.kind, kept.actor) == ("reply", "claude")
+    (path,) = box.home.glob("*.json")
+    (thread,) = json.loads(path.read_bytes())["threads"].values()
+    assert thread["cache"]["whole"] is False
+    put(box, "The press ran well today. " * 180, "other")
+    raised = only(box.triage(Fake({**UPDATE, "kind": "decide"})).snapshot)
+    assert (raised.kind, raised.actor) == ("decide", "claude")
+
+
+def test_a_recorded_answer_on_part_may_not_clear_either(box: Box, tmp_path: Path) -> None:
+    put(box)
+    recordings = tmp_path / "answers.jsonl"
+    RecordingBackend(Fake(UPDATE), recordings).judge(box.look().entries[0].conversation, own=OWN)
+    snapshot = box.triage(ReplayBackend(recordings, "fake-model")).snapshot
+    assert (only(snapshot).kind, only(snapshot).actor) == ("decide", "rules")
+    assert any(f"replay: {state.PARTLY_SEEN}: {CUT}" in n for n in snapshot.notices)
+
+
+def clear_on_part(box: Box, *, in_file: bool) -> None:
+    """Leave a cached clearing that does not say, or denies, that it was made on everything."""
+    put(box, "The press ran well today. Please approve the proof.")
+    box.triage(Fake(UPDATE))
+    (path,) = box.home.glob("*.json")
+    saved = json.loads(path.read_bytes())
+    (thread,) = saved["threads"].values()
+    assert thread["cache"].pop("whole") is True and thread["cache"]["proposal"]["kind"] == "fyi"
+    if in_file:
+        thread["cache"]["whole"] = False
+    path.write_text(json.dumps(saved))
+
+
+@pytest.mark.parametrize("answer", [UPDATE, BackendError("no answer"), UsageLimit("limit")])
+def test_triage_says_why_an_earlier_clearing_no_longer_stands(box: Box, answer: Any) -> None:
+    clear_on_part(box, in_file=False)
+    snapshot = box.triage(Fake(answer)).snapshot
+    said = any(f"an earlier one {state.PARTLY_SEEN}" in n for n in snapshot.notices)
+    assert said == (only(snapshot).actor == "rules") == (answer is not UPDATE)
+
+
+@pytest.mark.parametrize("in_file", [False, True])
+def test_a_cached_clearing_made_on_part_does_not_stand(box: Box, in_file: bool) -> None:
+    clear_on_part(box, in_file=in_file)
+    snapshot = box.look()
+    assert (only(snapshot).kind, only(snapshot).actor) == ("decide", "rules")
+    assert any(f"an earlier one {state.PARTLY_SEEN}" in n for n in snapshot.notices)
+    assert only(box.look()).kind == "decide"
+    # It is asked about again, and an answer on all of it counts.
+    assert only(box.triage(Fake(UPDATE)).snapshot).kind == "fyi"
+
+
+LONG_HEADER, HEADER_CUT = "x" * 201, "the end of a long header"
+QUOTED = replace(msg(), body=TELL + "q" * 801, authored=(Span(0, len(TELL)),))
+
+
+@pytest.mark.parametrize(
+    ("messages", "cut"),
+    [
+        ([msg()], ()),
+        ([msg(body=f"{TELL} " + "x" * (3_999 - len(TELL)))], ()),
+        ([msg(body=f"{TELL} " + "x" * (4_000 - len(TELL)))], (CUT,)),
+        ([msg(f"x-{i}") for i in range(12)], ()),
+        ([msg(f"x-{i}") for i in range(13)], ("older messages",)),
+        ([replace(msg(), subject=LONG_HEADER[1:])], ()),
+        ([replace(msg(), subject=LONG_HEADER)], (HEADER_CUT,)),
+        ([replace(msg(), from_header=LONG_HEADER)], (HEADER_CUT,)),
+        ([replace(msg(), to_header=LONG_HEADER)], (HEADER_CUT,)),
+        ([replace(msg(), cc_header=LONG_HEADER, subject=LONG_HEADER)], (HEADER_CUT,)),
+        ([QUOTED], ("the end of long quoted history",)),
+    ],
+)
+def test_every_cut_is_carried_on_the_decision(
+    messages: list[Message], cut: tuple[str, ...]
+) -> None:
+    assert judge(OK, *messages).cut == cut
 
 
 # The ids the schema allows
