@@ -7,15 +7,25 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from inboxview import mail, state
 from inboxview.app import build_snapshot
 from inboxview.draft import DraftRefused, recipients
-from inboxview.model import Action, Snapshot
+from inboxview.model import (
+    Action,
+    Backend,
+    BackendName,
+    Conversation,
+    Decision,
+    Evidence,
+    Snapshot,
+)
 from inboxview.rules import RulesBackend
 from inboxview.state import StateError
 
@@ -42,12 +52,14 @@ class Box:
         path.write_bytes(eml(number, body, extra))
         return path
 
-    def look(self, action: tuple[Action, str] | None = None) -> Snapshot:
+    def look(
+        self, action: tuple[Action, str] | None = None, backend: Backend | None = None
+    ) -> Snapshot:
         return build_snapshot(
             self.root,
             state_home=self.home,
             own=frozenset({ME}),
-            backend=RulesBackend(),
+            backend=backend or RulesBackend(),
             now=NOW,
             action=action,
         )
@@ -85,6 +97,37 @@ def test_a_call_is_refused_while_one_of_the_messages_cannot_be_read(
             box.look((call, "a"))
     assert isinstance(refused.value, ValueError)  # what the command line expects of a refusal
     assert box.calls() == [("a", "rules", "decide")]
+
+
+class Judge:
+    name: BackendName = "claude"
+
+    def judge(self, conversation: Conversation, *, own: frozenset[str]) -> Decision:
+        m = conversation.messages[0]
+        quote = Evidence("claude", m.id, "body", 0, len(m.body), m.body)
+        return Decision("decide", "claude", "judged", (quote,), False, False)
+
+
+def test_a_partial_read_is_shown_with_its_notice_and_replaces_nothing(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Thanks for the boxes.")
+    complete = box.look(backend=Judge()).entries
+    real = mail._read_file
+
+    def locked(path: Path, limit: int) -> bytes:
+        if path == second:
+            raise PermissionError("in use")
+        return real(path, limit)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail, "_read_file", locked)
+        partial = box.look()
+    assert partial.notices[0] == "files skipped: 1 unreadable"
+    assert len(partial.entries[0].conversation.messages) == 1
+    assert partial.entries[0].decision.actor == "rules"
+    assert box.look().entries == complete and complete[0].decision.actor == "claude"
 
 
 def test_mail_moved_from_new_to_cur_between_the_listings_is_still_found(
@@ -309,6 +352,233 @@ def test_state_from_before_content_identities_keeps_its_calls(box: Box) -> None:
     assert box.calls() == [("a", "user", "fyi")]
 
 
+# What a call covers
+
+
+def rewrite_state(box: Box, change: Callable[[dict[str, Any]], None]) -> None:
+    (path,) = box.home.glob("*.json")
+    tree = json.loads(path.read_bytes())
+    change(tree)
+    path.write_text(json.dumps(tree))
+
+
+def missing(path: Path, box: Box, do: tuple[Action, str] | None = None) -> Snapshot:
+    """A look during which the file is not in the listing."""
+    away = path.rename(box.root.parent / path.name)
+    try:
+        return box.look(do)
+    finally:
+        away.rename(path)
+
+
+@pytest.mark.parametrize("call", ["done", "show"])
+def test_a_message_missing_from_the_listing_is_not_covered_when_it_returns(
+    box: Box, call: Action
+) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look()
+    shown = missing(second, box, (call, "a"))
+    assert [e.decision.actor for e in shown.entries] == ["user"]
+    assert box.calls() == [("a", "rules", "decide")]
+
+
+def test_a_message_edited_while_it_was_missing_is_not_covered_either(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look()
+    missing(second, box, ("done", "a"))
+    box.put(2, "Can you approve the proof?", "Status: RO\n")
+    assert box.calls() == [("a", "rules", "decide")]
+
+
+def test_a_message_the_call_covered_may_go_and_come_back(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look(("done", "a"))
+    assert missing(second, box).entries[0].decision.actor == "user"
+    assert box.calls() == [("a", "user", "fyi")]
+
+
+def test_a_deleted_message_blocks_nothing_even_beside_a_bad_file(box: Box) -> None:
+    box.put(1, "Can you approve the proof?")
+    box.put(2, "Thanks.")
+    (box.root / "bad.eml").write_bytes(b"not a message")
+    box.look()
+    (box.root / "2.eml").unlink()
+    assert box.look(("done", "a")).entries[0].decision.actor == "user"
+    (box.root / "worse.eml").write_bytes(b"not a message either")
+    assert box.look(("show", "a")).entries[0].decision.reason == "user_show"
+    box.put(1, "Can you approve the proof?", "Status: RO\n")
+    assert box.look().entries[0].decision.reason == "user_show"
+
+
+def test_an_unreadable_message_still_refuses_a_call_at_the_second_look(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look()
+    second.write_bytes(b"")
+    box.look()
+    with pytest.raises(StateError, match="not every message"):
+        box.look(("done", "a"))
+    second.unlink()
+    assert box.look(("done", "a")).entries[0].decision.actor == "user"
+
+
+def test_an_unreadable_message_refuses_a_call_beside_a_file_that_always_was(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    (box.root / "bad.eml").write_bytes(b"not a message")
+    box.look()
+    second.write_bytes(b"")
+    with pytest.raises(StateError, match="not every message"):
+        box.look(("done", "a"))
+
+
+def as_before(tree: dict[str, Any]) -> None:
+    """The state as it was written before calls recorded what they cover."""
+    tree.pop("gaps", None)
+    for thread in tree["threads"].values():
+        thread.pop("absent", None)
+        if thread["override"]:
+            thread["override"].pop("covered", None)
+
+
+def test_a_call_in_an_old_state_covers_what_is_there_when_it_is_first_read(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look(("done", "a"))
+    rewrite_state(box, as_before)
+    assert box.calls() == [("a", "user", "fyi")]
+    assert missing(second, box).entries[0].decision.actor == "user"
+    assert box.calls() == [("a", "user", "fyi")]
+
+
+def test_a_call_in_an_old_state_does_not_cover_what_is_missing_then(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    second = box.put(2, "Can you approve the proof?")
+    box.look(("done", "a"))
+    rewrite_state(box, as_before)
+    assert missing(second, box).entries[0].decision.actor == "user"
+    assert box.calls() == [("a", "rules", "decide")]
+
+
+# Files with the same content
+
+
+def twins(box: Box) -> tuple[list[Path], dict[Path, str]]:
+    """Two files, separately tracked, that differ only in a header, and the letter each has."""
+    paths = [box.root / "x.eml", box.root / "y.eml"]
+    for name, path in zip("xy", paths, strict=True):
+        path.write_bytes(eml(1, "Can you approve?", f"X-Copy: {name}\n"))
+    ids = {f"sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}": p for p in paths}
+    entries = box.look().entries
+    letters = {ids[e.conversation.messages[0].id]: e.conversation.letter for e in entries}
+    assert sorted(letters.values()) == ["a", "b"]
+    return paths, letters
+
+
+def touch(path: Path) -> None:
+    path.write_bytes(b"Status: RO\n" + path.read_bytes())
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("other", ["stays", "deleted"])
+def test_either_of_two_alike_keeps_its_call_and_letter(box: Box, which: int, other: str) -> None:
+    paths, letters = twins(box)
+    mine, its = paths[which], paths[1 - which]
+    box.look(("done", letters[mine]))
+    expected = [(letters[mine], "user", "fyi")]
+    if other == "deleted":
+        its.unlink()
+        box.look()
+    else:
+        expected.append((letters[its], "rules", "decide"))
+    for _ in range(2):
+        touch(mine)
+        assert sorted(box.calls()) == sorted(expected)
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_an_edit_of_one_while_the_other_goes_cannot_be_decided(box: Box, which: int) -> None:
+    paths, letters = twins(box)
+    box.look(("done", letters[paths[which]]))
+    paths[1 - which].unlink()
+    touch(paths[which])
+    assert [call[1:] for call in box.calls()] == [("rules", "decide")]
+    # Nor may the call come to rest on the other, should that be back with another header.
+    paths[1 - which].write_bytes(eml(1, "Can you approve?", "X-Copy: other\n"))
+    assert {call[1:] for call in box.calls()} == {("rules", "decide")}
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_an_edit_of_both_at_once_shows_both(box: Box, which: int) -> None:
+    paths, letters = twins(box)
+    box.look(("done", letters[paths[which]]))
+    for path in paths:
+        touch(path)
+    assert sorted(box.calls()) == [("a", "rules", "decide"), ("b", "rules", "decide")]
+
+
+def test_an_edit_with_a_new_copy_at_once_shows_both(box: Box) -> None:
+    path = box.put(1, "Can you approve?")
+    box.look(("done", "a"))
+    touch(path)
+    (box.root / "copy.eml").write_bytes(eml(1, "Can you approve?", "X-Copy: 1\n"))
+    assert sorted(box.calls()) == [("a", "rules", "decide"), ("b", "rules", "decide")]
+
+
+def test_two_alike_in_one_conversation_keep_the_call_when_both_are_edited(box: Box) -> None:
+    box.put(1, "The boxes arrived.")
+    copies = [box.root / "x.eml", box.root / "y.eml"]
+    for path in copies:
+        path.write_bytes(eml(2, "Can you approve?", f"X-Copy: {path.name}\n"))
+    assert box.calls() == [("a", "rules", "decide")]
+    box.look(("done", "a"))
+    for path in copies:
+        touch(path)
+    assert box.calls() == [("a", "user", "fyi")]
+
+
+def test_alike_files_edited_together_stay_in_their_own_conversations(box: Box) -> None:
+    paths = []
+    for name in "xy":
+        root = eml(1, f"Boxes {name} arrived.").replace(b"<1@client", f"<{name}@client".encode())
+        (box.root / f"{name}.eml").write_bytes(root.replace(b"Proof", f"Proof {name}".encode()))
+        paths.append(box.root / f"{name}2.eml")
+        reply = eml(2, "Can you approve?").replace(b"<1@client", f"<{name}@client".encode())
+        paths[-1].write_bytes(reply)
+    before = {e.conversation.letter: e.conversation.messages for e in box.look().entries}
+    assert {len(messages) for messages in before.values()} == {2}
+    done = next(k for k, ms in before.items() if any("Boxes x" in m.body for m in ms))
+    box.look(("done", done))
+    for path in paths:
+        touch(path)
+    entries = box.look().entries
+    after = {e.conversation.letter: e for e in entries}
+    assert after.keys() == before.keys()
+    assert after[done].decision.actor == "user"
+    for letter, messages in before.items():
+        bodies = sorted(m.body for m in messages)
+        assert sorted(m.body for m in after[letter].conversation.messages) == bodies
+
+
+def test_a_copy_tracked_without_its_content_is_not_mistaken_for_the_other(box: Box) -> None:
+    paths, letters = twins(box)
+    box.look(("done", letters[paths[0]]))
+
+    def strip(tree: dict[str, Any]) -> None:
+        # What the version before wrote for the second of two files with the same content.
+        as_before(tree)
+        (thread,) = [t for t in tree["threads"].values() if t["letter"] == letters[paths[1]]]
+        thread["seen"] = [entry.split(" ")[0] for entry in thread["seen"]]
+
+    rewrite_state(box, strip)
+    paths[0].unlink()
+    touch(paths[1])
+    assert "fyi" not in [kind for _, _, kind in box.calls()]
+
+
 # Addresses
 
 
@@ -320,3 +590,59 @@ def test_no_reply_is_drafted_to_a_domain_the_message_did_not_name(box: Box, head
     (entry,) = box.look().entries
     with pytest.raises(DraftRefused, match="no clear address"):
         recipients(entry.conversation.messages, frozenset({ME}))
+
+
+def drafted(box: Box, raw: bytes) -> tuple[str, ...]:
+    (box.root / "1.eml").write_bytes(raw)
+    (entry,) = box.look().entries
+    return recipients(entry.conversation.messages, frozenset({ME}))[1]
+
+
+FROM = b"From: Nadia Orr <nadia@client.example>\n"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Reply-To:",
+        "Reply-To:   ",
+        "Reply-To:\n ",
+        "Reply-To: =?utf-8?q??=",
+        "Reply-To: <>",
+        "Reply-To: the desk",
+        "Reply-To: desk@",
+        "Reply-To: undisclosed:;",
+        "Reply-To: ,",
+    ],
+)
+def test_a_reply_to_that_names_nobody_is_not_one_that_is_absent(box: Box, header: str) -> None:
+    with pytest.raises(DraftRefused, match="no clear address"):
+        drafted(box, eml(1, "Can you approve?", header + "\n"))
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"",
+        b"From:\n",
+        b"From: <>\n",
+        b"From: Nadia Orr\n",
+        b"From: undisclosed:;\n",
+        b"From: nadia@\n",
+        b"From: =?utf-8?q??=\n",
+    ],
+)
+@pytest.mark.parametrize("reply_to", [b"", b"Reply-To: desk@other.example\n"])
+def test_no_reply_is_drafted_to_a_message_without_a_sender(
+    box: Box, header: bytes, reply_to: bytes
+) -> None:
+    raw = eml(1, "Can you approve?")
+    assert raw.startswith(FROM)
+    with pytest.raises(DraftRefused, match="no clear address"):
+        drafted(box, raw.replace(FROM, header + reply_to))
+
+
+def test_an_ordinary_reply_to_and_an_absent_one_still_say_where_a_reply_goes(box: Box) -> None:
+    assert drafted(box, eml(1, "Can you approve?")) == ("nadia@client.example",)
+    desk = eml(1, "Can you approve?", "Reply-To: desk@client.example\n")
+    assert drafted(box, desk) == ("desk@client.example",)

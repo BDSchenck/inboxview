@@ -46,6 +46,8 @@ _SEPARATOR = re.compile(
 )
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*(?=\s)")
 _REGISTRY = HeaderRegistry()
+# What reply_to_header says of a Reply-To that is there and empty. An absent one is "".
+EMPTY_REPLY_TO = "<>"
 # Scripts whose letters can pass for one another's.
 _ALIKE = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
 
@@ -216,6 +218,9 @@ def _parse(raw: bytes) -> tuple[Message, bool, bool]:
     from_, reply_to = _addresses(first("from")), _addresses(first("reply-to"))
     to, cc = _addresses(every("to")), _addresses(every("cc"))
     senders = from_.all_or_none()
+    reply_to_header = _decode_header(first("reply-to"))
+    if "reply-to" in headers:
+        reply_to_header = reply_to_header or EMPTY_REPLY_TO
     mids = _LINK_TOKEN.findall(first("message-id"))
     in_reply_to = first("in-reply-to")
     if _LINK_TOKEN.sub("", in_reply_to).strip():
@@ -232,12 +237,13 @@ def _parse(raw: bytes) -> tuple[Message, bool, bool]:
             from_header=_decode_header(first("from")),
             to_header=_decode_header(every("to")),
             cc_header=_decode_header(every("cc")),
-            reply_to_header=_decode_header(first("reply-to")),
+            reply_to_header=reply_to_header,
             sender=senders[0] if len(senders) == 1 else None,
             # The user may be one of several, and must not be lost with another's address.
             to=to.addresses,
             cc=cc.addresses,
-            reply_to=reply_to.all_or_none(),
+            # Without a sender there is nobody whose word it is that a reply should go there.
+            reply_to=reply_to.all_or_none() if senders else (),
             subject=_decode_header(first("subject")),
             auto_submitted=_decode_header(first("auto-submitted")),
             list_id=_decode_header(first("list-id")),

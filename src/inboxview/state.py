@@ -10,7 +10,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin, get_type_hints
@@ -39,6 +39,7 @@ else:
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_ACTIVITY = 32
 MAX_REASON = 200
+MAX_KEPT = 4
 LOCK_TIMEOUT = 2.0
 
 
@@ -58,11 +59,15 @@ class NotAsked(BackendError):
     """This conversation was not put to the backend, so the rules judge it and nobody failed."""
 
 
-# These four records are the state file: their fields are its keys.
+# These four records are the state file: their fields are its keys. A field with a default is one
+# that files written before it existed lack.
 @dataclass
 class _Override:
     action: Action
     at: datetime
+    # The files read when the call was made. A call from before this was kept covers those of its
+    # conversation that are there the first time it is looked at again.
+    covered: list[str] | None = None
 
 
 @dataclass
@@ -84,6 +89,10 @@ class _Thread:
     seen: list[str]
     override: _Override | None
     cache: _Cache | None
+    # The files of ``seen`` that were not read, and whether each may still be there, unreadable.
+    absent: dict[str, bool] = field(default_factory=dict)
+    # Answers of another backend from before part of the conversation could not be read.
+    kept: list[_Cache] = field(default_factory=list)
 
     @property
     def id(self) -> str:
@@ -103,6 +112,7 @@ class _State:
     judged: int
     cleared: int
     drafts: int
+    gaps: int | None = None  # how many files the last look could not read
 
 
 def transact(
@@ -115,6 +125,7 @@ def transact(
     now: datetime,
     action: tuple[Action, str] | None,
     incomplete: bool,
+    gaps: int | None = None,
     expected: str | None = None,
     drafted: int = 0,
 ) -> tuple[tuple[Entry, ...], tuple[Activity, ...], Today, tuple[str, ...]]:
@@ -131,7 +142,8 @@ def transact(
         if state.day != day:
             state.day, state.judged, state.cleared, state.drafts = day, 0, 0, 0
         judged: list[tuple[_Thread, Conversation, _Cache]] = []
-        for thread, messages, previous in _reconcile(state, groups, notices):
+        gaps = int(incomplete) if gaps is None else gaps
+        for thread, messages, previous in _reconcile(state, groups, gaps, notices):
             ids = json.dumps(sorted(m.id for m in messages))
             conversation = Conversation(thread.id, thread.letter, _digest(ids), tuple(messages))
             cache = _refresh(state, thread, conversation, previous, own, backend, at, notices)
@@ -195,41 +207,86 @@ def _content(message: Message) -> str:
     return "content:" + _digest(json.dumps(parts))
 
 
+def _file(entry: str) -> str:
+    return entry.partition(" ")[0]
+
+
 class _Known:
     """Which conversation each message belongs to.
 
     An entry of ``seen`` is "FILE CONTENT", the two identities of one message, or only "FILE" for
-    one seen before there was a content identity and for a copy of a message that has it already.
+    one last read before its content identity was kept. Separate files may have the same content.
     """
 
-    def __init__(self, state: _State, messages: list[Message]) -> None:
-        self.owner: dict[str, str] = {}
+    def __init__(self, state: _State, groups: tuple[tuple[Message, ...], ...]) -> None:
+        self.threads = state.threads
+        self.owner: dict[str, str] = {}  # by the file that was read
+        self.was: dict[str, str] = {}  # the file a message was before it was edited
+        self.unsure: set[str] = set()  # conversations whose call may be about another message
+        self.home = {_file(e): key for key, t in state.threads.items() for e in t.seen}
+        self.old = False  # whether one has just gone whose content is not known
+        self.group = {m.id: group for group in groups for m in group}
+        lost: dict[str, list[str]] = {}  # the files that were not read, by content
         for key, thread in state.threads.items():
-            self.owner.update((part, key) for entry in thread.seen for part in entry.split(" "))
-        self.parts: dict[str, list[str]] = {}
-        claimed: set[str] = set()
-        # Of several copies, the one whose file is known is the message. The rest are new ones.
-        for m in sorted(messages, key=lambda m: (m.id not in self.owner, m.id)):
-            content = _content(m)
-            here, there = self.owner.get(m.id), self.owner.get(content)
-            mine = content not in claimed and (here is None or there in (None, here))
-            self.parts[m.id] = [m.id, content] if mine else [m.id]
-            if mine:
-                claimed.add(content)
+            for entry in thread.seen:
+                file, _, content = entry.partition(" ")
+                if file in self.group:
+                    self.owner[file] = key
+                elif content:
+                    lost.setdefault(content, []).append(file)
+                else:
+                    self.old |= file not in thread.absent
+        found: dict[str, list[str]] = {}
+        for m in (m for group in groups for m in group if m.id not in self.owner):
+            found.setdefault(_content(m), []).append(m.id)
+        # Those that can be only one message come first: the rest may be told apart by their company.
+        for content in sorted(found, key=lambda c: (len(found[c]), len(lost.get(c, ())), c)):
+            self._match(sorted(found[content]), lost.get(content, []))
 
-    def thread(self, message: Message) -> str | None:
-        found = (self.owner.get(part) for part in self.parts[message.id])
-        return next((key for key in found if key is not None), None)
+    def _company(self, file: str) -> set[str]:
+        """The conversations that other messages grouped with this one belong to."""
+        return {self.owner[m.id] for m in self.group[file] if m.id in self.owner}
+
+    def _match(self, found: list[str], lost: list[str]) -> None:
+        company = {file: self._company(file) for file in found}
+        for key in sorted({self.home[file] for file in lost}):
+            here = [file for file in found if company[file] == {key}]
+            there = [file for file in lost if self.home[file] == key]
+            if here and there:
+                self._pair(here, there)
+        found = [file for file in found if file not in self.owner]
+        lost = [file for file in lost if file not in self.was.values()]
+        if found and lost:
+            self._pair(found, lost)
+
+    def _pair(self, found: list[str], lost: list[str]) -> None:
+        # What was there the last time is what was edited, rather than something long gone.
+        recent = [f for f in lost if f not in self.threads[self.home[f]].absent] or lost
+        homes = {self.home[file] for file in lost}
+        sure = len(found) == len(recent) == 1 and not self.old
+        if not sure and len(homes) == 1 and len(found) <= len(lost):
+            # Whichever is which, all are of one conversation and its call covers them all.
+            call = self.threads[min(homes)].override
+            sure = call is not None and set(lost) <= set(call.covered or ())
+        if not sure:
+            # It could be a message the user never dismissed, so no call may hide it.
+            self.unsure |= homes
+            # Nor may a guess join it to another conversation than its own.
+            found = [f for f in found if not self._company(f) or self._company(f) == homes]
+        order = sorted(recent, key=lambda f: (_index(self.threads[self.home[f]].letter), f))
+        order += [file for file in lost if file not in recent]
+        for file, before in zip(found, order, strict=False):
+            self.owner[file], self.was[file] = self.home[before], before
 
 
 def _reconcile(
-    state: _State, groups: tuple[tuple[Message, ...], ...], notices: list[str]
+    state: _State, groups: tuple[tuple[Message, ...], ...], gaps: int, notices: list[str]
 ) -> list[tuple[_Thread, list[Message], Decision | None]]:
     """Each visible conversation with its messages and what was decided about it before."""
-    known = _Known(state, [m for group in groups for m in group])
+    known = _Known(state, groups)
     placed: list[tuple[set[str], list[Message]]] = []
     for group in groups:
-        keys = {key for m in group if (key := known.thread(m)) is not None}
+        keys = {known.owner[m.id] for m in group if m.id in known.owner}
         messages = list(group)
         # A conversation that now reads as several groups keeps its one letter.
         for other in [p for p in placed if p[0] & keys]:
@@ -246,25 +303,64 @@ def _reconcile(
             keys = {new.id}
         first, *rest = sorted((state.threads[k] for k in keys), key=lambda t: _index(t.letter))
         previous = first.effective()
+        before = {known.was.get(m.id, m.id): m.id for m in messages}
+        for thread in (first, *rest):
+            _follow(thread, before)
         if rest:
-            _merge(first, rest, notices)
+            _merge(first, rest, before, notices)
             for joined in rest:
                 del state.threads[joined.id]
-        if any(known.thread(m) is None for m in messages):
+        # Any message the call was not made on ends it, whether it is new or has come back.
+        call = first.override
+        uncovered = call and not {m.id for m in messages} <= set(call.covered or ())
+        if uncovered or keys & known.unsure:
             first.override = None
-        present = {part for m in messages for part in known.parts[m.id]}
         # An edited file takes the place of the one it was.
-        kept = [entry for entry in first.seen if not present.intersection(entry.split(" "))]
-        first.seen = sorted([*kept, *(" ".join(known.parts[m.id]) for m in messages)])
+        kept = [entry for entry in first.seen if _file(entry) not in before]
+        first.seen = sorted([*kept, *(f"{m.id} {_content(m)}" for m in messages)])
         visible.append((first, messages, previous))
+    for key in known.unsure & state.threads.keys():
+        state.threads[key].override = None
+    _note_absent(state, {m.id for group in groups for m in group}, gaps)
     return visible
 
 
-def _merge(first: _Thread, rest: list[_Thread], notices: list[str]) -> None:
+def _follow(thread: _Thread, before: dict[str, str]) -> None:
+    """Let the call cover its messages under the names their files have now."""
+    call = thread.override
+    if call is not None:
+        if call.covered is None:
+            call.covered = [file for file in map(_file, thread.seen) if file in before]
+        call.covered = sorted(before.get(file, file) for file in call.covered)
+
+
+def _note_absent(state: _State, read: set[str], gaps: int) -> None:
+    """Tell a message that may be one of the unreadable files from one that was deleted.
+
+    Only a message that went missing when more files became unreadable may be one of them. A wrong
+    guess hides nothing: a call does not cover a message that was not there.
+    """
+    last = gaps if state.gaps is None else state.gaps
+    for thread in state.threads.values():
+        was = thread.absent
+        thread.absent = {
+            file: was[file] and gaps >= last if file in was else gaps > last
+            for file in map(_file, thread.seen)
+            if file not in read
+        }
+    state.gaps = gaps
+
+
+def _merge(first: _Thread, rest: list[_Thread], before: dict[str, str], notices: list[str]) -> None:
     threads = [first, *rest]
     calls = [t.override for t in threads if t.override is not None]
     decisions = [t.effective() for t in threads]
-    first.override = calls[0] if calls else None
+    covered = {file for call in calls for file in call.covered or ()}
+    for thread in (t for t in threads if t.override is None):
+        # What agrees with the call it covers too, except what was missing then or is now.
+        files = set(map(_file, thread.seen)) - thread.absent.keys()
+        covered |= {before[file] for file in files if file in before}
+    first.override = replace(calls[0], covered=sorted(covered)) if calls else None
     # A call on one part must not clear a request in another that the user never dismissed.
     if calls and len({d is not None and d.kind in WAITING for d in decisions}) > 1:
         first.override = None
@@ -273,6 +369,7 @@ def _merge(first: _Thread, rest: list[_Thread], notices: list[str]) -> None:
     for other in rest:
         first.aliases += [other.letter, *other.aliases]
         first.seen += other.seen
+        first.absent.update(other.absent)
 
 
 def _refresh(
@@ -287,11 +384,13 @@ def _refresh(
 ) -> _Cache:
     old = thread.cache
     key = _policy_key(own, backend.name)
-    # A model's answer outlives a later look that asks no model, or asks it another way.
-    keys = {key, *(_policy_key(own, n) for n in ("claude", "replay") if old and old.proposal)}
-    if old is not None and old.revision == conversation.revision and old.policy_key in keys:
-        if _grounded(conversation, old.baseline) and _grounded(conversation, old.decision):
-            return old
+    for cache in (old, *thread.kept):
+        if cache is not None and _still_good(cache, conversation, own, backend):
+            _keep(thread, cache)
+            effective = _apply(cache.decision, thread.override)
+            if cache is not old and previous != effective:
+                _record(state, thread, previous, effective, at)
+            return cache
     baseline = RulesBackend().judge(conversation, own=own)
     if not _grounded(conversation, baseline):
         raise BackendError("the rules cited words that are not in the message")
@@ -310,11 +409,36 @@ def _refresh(
             key = _policy_key(own, "rules")
     if proposal is not None or backend.name == "rules":
         state.judged += 1
-    thread.cache = _Cache(conversation.revision, key, baseline, proposal)
-    effective = _apply(thread.cache.decision, thread.override)
+    cache = _Cache(conversation.revision, key, baseline, proposal)
+    _keep(thread, cache)
+    effective = _apply(cache.decision, thread.override)
     if old is None or old.revision != conversation.revision or previous != effective:
         _record(state, thread, previous, effective, at)
-    return thread.cache
+    return cache
+
+
+def _still_good(
+    cache: _Cache, conversation: Conversation, own: frozenset[str], backend: Backend
+) -> bool:
+    # A model's answer outlives a later look that asks no model, or asks it another way.
+    names = {backend.name, *(("claude", "replay") if cache.proposal else ())}
+    return (
+        cache.revision == conversation.revision
+        and cache.policy_key in {_policy_key(own, name) for name in names}
+        and _grounded(conversation, cache.baseline)
+        and _grounded(conversation, cache.decision)
+    )
+
+
+def _keep(thread: _Thread, cache: _Cache) -> None:
+    """Make this the judgement. A model's earlier one stays until every message is there again.
+
+    What the rules decided need not be kept: they would decide it again.
+    """
+    others = [c for c in (thread.cache, *thread.kept) if c and c.proposal]
+    others = [c for c in others if c.revision != cache.revision]
+    thread.kept = others[:MAX_KEPT] if thread.absent else []
+    thread.cache = cache
 
 
 def _policy_key(own: frozenset[str], backend: str) -> str:
@@ -375,15 +499,14 @@ def _act(
         hint = "; the mailbox could not be read completely" if incomplete else ""
         raise UnknownLetterError(f"no conversation {letter!r}{hint}")
     thread, conversation, cache = found[0]
-    present = {m.id for m in conversation.messages}
-    if incomplete and any(present.isdisjoint(entry.split(" ")) for entry in thread.seen):
+    if any(thread.absent.values()):
         raise UnreadableError(
             f"not every message of {letter!r} could be read, so nothing was changed"
         )
     if thread.override is not None and thread.override.action == call:
         return
     previous = thread.effective()
-    thread.override = _Override(call, at)
+    thread.override = _Override(call, at, sorted(m.id for m in conversation.messages))
     _record(state, thread, previous, _apply(cache.decision, thread.override), at)
 
 
@@ -468,7 +591,7 @@ def _decode(path: Path, data: bytes) -> _State:
     except (ValueError, TypeError, RecursionError) as error:
         raise _broken(path, error) from error
     letters = [x for t in state.threads.values() for x in (t.letter, *t.aliases)]
-    seen = [part for t in state.threads.values() for entry in t.seen for part in entry.split(" ")]
+    seen = [_file(entry) for t in state.threads.values() for entry in t.seen]
     if (
         state.version != 1
         or len(state.activity) > MAX_ACTIVITY
@@ -494,7 +617,9 @@ def _typed(kind: Any, value: Any) -> Any:
         return {key: _typed(args[1], item) for key, item in value.items()}
     if is_dataclass(kind) and isinstance(kind, type) and isinstance(value, dict):
         hints = get_type_hints(kind)
-        if set(value) != set(hints):
+        defaults = [(f.name, f.default, f.default_factory) for f in fields(kind)]
+        needed = {name for name, *default in defaults if default == [MISSING, MISSING]}
+        if not needed <= set(value) <= set(hints):
             raise ValueError("unexpected fields")
         return kind(**{key: _typed(hints[key], item) for key, item in value.items()})
     if kind is datetime and isinstance(value, str) and value.endswith("Z"):

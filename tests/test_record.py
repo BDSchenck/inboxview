@@ -80,14 +80,24 @@ def test_the_check_can_fail(copies: tuple[Path, Path], old: str, new: str, probl
     assert any(problem in found for found in recorder.check(demo, still))
 
 
-def test_a_recording_over_the_limit_is_not_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("budget", "name"),
+    [("MAX_DEMO_BYTES", "demo.svg"), ("MAX_SCREENSHOT_BYTES", "screenshot.svg")],
+)
+def test_a_recording_over_either_limit_replaces_neither_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str, name: str
 ) -> None:
-    monkeypatch.setattr(recorder, "MAX_DEMO_BYTES", 1000)
+    monkeypatch.setattr(recorder, budget, 1000)
     monkeypatch.setattr(recorder, "frame_times", lambda: [0.0, recorder.SNAPSHOT_TIME])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match=f"{name} would be over 1000 bytes"):
         recorder.record(tmp_path / "docs")
     assert not (tmp_path / "docs").exists()
+    for each in ("demo.svg", "screenshot.svg"):
+        (tmp_path / each).write_text("the last recording")
+    with pytest.raises(SystemExit):
+        recorder.record(tmp_path)
+    for each in ("demo.svg", "screenshot.svg"):
+        assert (tmp_path / each).read_text() == "the last recording"
 
 
 def test_the_background_is_pitch_black(recorded: tuple[Path, Path]) -> None:

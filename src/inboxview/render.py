@@ -492,15 +492,16 @@ def list_lines(snapshot: Snapshot) -> list[str]:
 
 
 def _because(entry: Entry, decision: Decision) -> str:
-    known = _BECAUSE.get(decision.reason)
     who = _who(_winner(entry, decision))
+    if decision.actor == "claude":
+        # Claude cites words, and whoever wrote them need not be the one who is waiting.
+        return f"Claude judged it so ({_reason(decision.reason)}), quoting {who}"
+    known = _BECAUSE.get(decision.reason)
     if known:
         return known.format(who=who)
     if decision.kind not in WAITING:
         return _reason(decision.reason)
     wants = "asks for a decision" if decision.kind == "decide" else "asks a question"
-    if decision.actor != "rules":
-        return f"{who} {wants} ({_reason(decision.reason)})"
     direct = any(e.rule == "direct_to" for e in decision.evidence)
     where = " in a message addressed to you" if direct else ""
     return f"{who} {wants}{where}, and no later reply from you was found"
@@ -531,7 +532,7 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
         lines.append(Text("Suspicious: it could be posing as something it is not.", style=WARN))
     if decision.protected:
         lines.append(Text("Protected: it asks you directly, so Claude may not move it to CLEARED."))
-    lines += [Text(""), _rule("EVIDENCE", width)]
+    lines += [Text(""), _rule("EVIDENCE (line breaks and spacing normalized)", width)]
     for evidence in decision.evidence:
         message = _message(entry, evidence.message_id)
         sent = message.sent_at
