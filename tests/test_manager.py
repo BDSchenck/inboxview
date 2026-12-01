@@ -374,22 +374,23 @@ def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
         assert part in brief, part
 
 
-def test_the_notice_names_the_outcomes_of_ask_as_the_readme_does() -> None:
+def test_the_notice_names_the_outcomes_of_ask_as_the_usage_page_does() -> None:
     root = Path(__file__).parents[1]
+    usage = " ".join((root / "docs/USAGE.md").read_text(encoding="utf-8").split())
     readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
     for outcome in (UNCHECKED, SAID):
-        assert f"`{outcome}`" in manager.NOTICE and f"`{outcome}`" in readme, outcome
+        assert f"`{outcome}`" in manager.NOTICE and f"`{outcome}`" in usage, outcome
     for gone in ("not in this mailbox", "share a word"):
-        assert gone not in manager.NOTICE and gone not in readme, gone
+        assert gone not in manager.NOTICE and gone not in usage + readme, gone
     assert "this is not proof that there is none" in manager.NOTICE
 
 
 def test_what_explain_gives_is_told_the_same_everywhere() -> None:
     root = Path(__file__).parents[1]
-    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    usage = " ".join((root / "docs/USAGE.md").read_text(encoding="utf-8").split())
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
     gives = "sender, subject and quoted evidence of one conversation, and the address a draft would go to"
-    assert gives in manager.NOTICE and gives in readme
+    assert gives in manager.NOTICE and gives in usage
     assert "subject, decision, quoted evidence, and the address a draft would go to" in brief
     assert (
         "prints one conversation's sender, subject and quoted evidence, and the address a draft "
@@ -397,9 +398,9 @@ def test_what_explain_gives_is_told_the_same_everywhere() -> None:
     )
 
 
-def test_the_readme_says_what_of_a_message_is_not_read() -> None:
-    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
-    limits = " ".join(readme.partition("## Limits")[2].split())
+def test_the_usage_page_says_what_of_a_message_is_not_read() -> None:
+    usage = (Path(__file__).parents[1] / "docs/USAGE.md").read_text(encoding="utf-8")
+    limits = " ".join(usage.partition("## Limits")[2].split())
     for part in (
         "All the inline plain-text parts of a message are read, in order.",
         "Inline text that could not be read is counted at the top of the screen",

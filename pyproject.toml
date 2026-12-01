@@ -11,7 +11,25 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Bryson Schenck" }]
+keywords = ["email", "eml", "inbox", "maildir", "terminal", "triage"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Email",
+    "Typing :: Typed",
+]
 dependencies = ["rich>=13.9"]
+
+[project.urls]
+Homepage = "https://github.com/BDSchenck/inboxview"
+Issues = "https://github.com/BDSchenck/inboxview/issues"
 
 [project.optional-dependencies]
 dev = ["build", "mypy", "pytest", "ruff"]
@@ -23,7 +41,15 @@ inboxview = "inboxview.cli:main"
 packages = ["src/inboxview"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests"]
+include = [
+    "/src",
+    "/tests",
+    "/docs/*.md",
+    "/docs/*.svg",
+    "/scripts/record_demo.py",
+    "/SECURITY.md",
+    "/.github/workflows/ci.yml",
+]
 
 [tool.mypy]
 strict = true
