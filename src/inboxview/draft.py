@@ -22,7 +22,8 @@ from inboxview.claude import (
     schema,
 )
 from inboxview.model import BackendError, Entry, Message
-from inboxview.render import safe
+from inboxview.render import _winner, safe
+from inboxview.rules import open_asks
 
 MAX_BODY = 8_000
 
@@ -43,10 +44,19 @@ class DraftRefused(Exception):
     """This conversation is not one to draft a reply to."""
 
 
+class UnclearRecipient(DraftRefused):
+    """More than one person could be meant, and the letter does not say which."""
+
+    def __init__(self, candidates: tuple[Message, ...]) -> None:
+        super().__init__("more than one person could be meant")
+        self.candidates = candidates
+
+
 class Draft(NamedTuple):
     to: tuple[str, ...]
     subject: str
     body: str
+    note: str = ""  # whom it is for and why, if somebody else has written since
 
     def text(self) -> str:
         return f"To: {', '.join(self.to)}\nSubject: {self.subject}\n\n{self.body}\n"
@@ -68,16 +78,41 @@ def _whole(header: str, parsed: tuple[str, ...]) -> bool:
     return not malformed and sorted(local for local, _ in found) == given
 
 
-def recipients(
-    messages: tuple[Message, ...], own: frozenset[str]
-) -> tuple[Message, tuple[str, ...]]:
-    """The latest message from someone else, and where its own headers say a reply goes."""
+def _newest(messages: tuple[Message, ...], own: frozenset[str]) -> Message:
+    """The latest message from someone else."""
     others = [m for m in messages if not is_own(m, own)]
     if not others:
         raise DraftRefused("nobody else has written in this conversation")
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     # max keeps the first of equals; the later message in the thread should win.
-    message = max(reversed(others), key=lambda m: m.sent_at or oldest)
+    return max(reversed(others), key=lambda m: m.sent_at or oldest)
+
+
+def _person(message: Message) -> str:
+    return (message.sender or message.from_header).casefold()
+
+
+def _answered(entry: Entry, own: frozenset[str]) -> Message:
+    """The message a draft answers: the one that explain names, if nobody else could be meant."""
+    messages = entry.conversation.messages
+    newest = _newest(messages, own)
+    about = _winner(entry, entry.decision)
+    if is_own(about, own):  # it rests on the owner's words, and they are not whom to write to
+        about, meant = newest, [m for m in messages if not is_own(m, own)]
+    else:
+        asking = open_asks(messages, own)
+        meant = [m for m in messages if m == about or m in asking]
+    people = {_person(m): m for m in meant}
+    if len(people) > 1:
+        raise UnclearRecipient(tuple(people.values()))
+    return about
+
+
+def recipients(
+    messages: tuple[Message, ...], own: frozenset[str], message: Message | None = None
+) -> tuple[Message, tuple[str, ...]]:
+    """The message to answer, or else the latest, and where its own headers say a reply goes."""
+    message = message or _newest(messages, own)
     sender = () if message.sender is None else (message.sender,)
     # A Reply-To that cannot be read is not a reason to write to somebody else.
     given = message.reply_to if message.reply_to_header else sender
@@ -108,7 +143,14 @@ def draft(entry: Entry, own: frozenset[str], ask_model: AskModel, body: str | No
     if entry.decision.suspicious or entry.baseline.suspicious:
         raise DraftRefused("this conversation is suspicious, so no reply is drafted")
     messages = entry.conversation.messages
-    message, to = recipients(messages, own)
+    message, to = recipients(messages, own, _answered(entry, own))
+    note, newest = "", _newest(messages, own)
+    if _person(newest) != _person(message):
+        note = (
+            f"the draft is for {safe(message.from_header)}, whose message explain "
+            f"{entry.conversation.letter} rests on; the newest mail in it is from "
+            f"{safe(newest.from_header) or 'an unknown sender'}"
+        )
     if body is None:
         prompt = _prompt(messages, message, own)
         given = ask_model(DRAFT_SYSTEM, DRAFT_SCHEMA, prompt).get("body")
@@ -121,7 +163,7 @@ def draft(entry: Entry, own: frozenset[str], ask_model: AskModel, body: str | No
     subject = safe(message.subject)
     if not re.match(r"re\s*:", subject, re.IGNORECASE):
         subject = f"Re: {subject}".strip()
-    return Draft(tuple(safe(a) for a in to), subject, body)
+    return Draft(tuple(safe(a) for a in to), subject, body, note)
 
 
 def outside(path: Path, mailbox: Path) -> Path:

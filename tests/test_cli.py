@@ -468,6 +468,36 @@ def test_an_unknown_letter_says_when_the_scan_was_incomplete(
 
 
 @real
+@pytest.mark.parametrize("command", ["explain", "done", "show", "draft"])
+@pytest.mark.parametrize("letter", ["", " "])
+def test_an_empty_letter_is_an_unknown_one(
+    joined: Path, run: Run, command: str, letter: str
+) -> None:
+    more = ("--body", "x") if command == "draft" else ()
+    said = f"inboxview: no conversation '{letter}'\n"
+    assert run(command, letter, *more) == (2, "", said)
+
+
+@real
+@pytest.mark.parametrize("path", ["reply.txt", "./reply.txt", "~/reply.txt", "../reply.txt"])
+def test_a_locked_session_refuses_a_relative_draft_path(
+    joined: Path, run: Run, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str
+) -> None:
+    folder = tmp_path / "here" / "session"
+    folder.mkdir(parents=True)
+    monkeypatch.chdir(folder)
+    draft = ("draft", "a", "--body", "Yes.", "--out")
+    monkeypatch.setenv("INBOXVIEW_LOCKED", "1")
+    code, out, err = run(*draft, path)
+    assert (code, out) == (2, "") and "--out must be an absolute path" in err
+    assert not list(folder.parent.rglob("*.txt"))
+    assert run(*draft, str(tmp_path / "kept.txt"))[0] == 0
+    assert (tmp_path / "kept.txt").is_file()
+    monkeypatch.delenv("INBOXVIEW_LOCKED")
+    assert run(*draft, "reply.txt")[0] == 0 and (folder / "reply.txt").is_file()
+
+
+@real
 def test_one_unreadable_file_is_mentioned_once(box: Path, run: Run) -> None:
     (box / "bad.eml").write_bytes(b"x" * (1024 * 1024 + 1))
     assert run()[1].count("skipped") == 1

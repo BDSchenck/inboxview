@@ -18,6 +18,17 @@ MAX_RECORDINGS = 32 * 1024 * 1024
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 _START = b'{"key": "' + b"0" * 64 + b'", "answer": {'
+# The text of an answer, as json.dumps writes it: ASCII, with one space after each comma and colon.
+_OPEN_TEXT = r'"(?:[ !#-\[\]-~]|\\(?:["\\bfnrt]|u[0-9a-f]{4}))*'
+_CUT_TEXT = _OPEN_TEXT + r"(?:\\(?:u[0-9a-f]{0,3})?)?"
+_WORDS = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
+_CUT_WORDS = "|".join(word[:size] for word in _WORDS for size in range(1, len(word) + 1))
+_NUMBER = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
+_CUT_NUMBER = r"-?(?:(?:0|[1-9][0-9]*)(?:\.|(?:\.[0-9]+)?(?:e(?:[+-][0-9]*)?)?))?"
+_NAME = re.compile(f'{_OPEN_TEXT}": '.encode())
+_CUT_NAME = re.compile(f'(?:{_CUT_TEXT}|{_OPEN_TEXT}":?)?'.encode())
+_VALUE = re.compile(f'{_OPEN_TEXT}"|{_NUMBER}|{"|".join(_WORDS)}'.encode())
+_CUT_VALUE = re.compile(f'(?:{_CUT_TEXT}|{_OPEN_TEXT}"|{_CUT_NUMBER}|{_CUT_WORDS})?'.encode())
 _FOREIGN = "that file exists and is not a recordings file from inboxview"
 
 
@@ -72,7 +83,7 @@ def _appendable(descriptor: int) -> tuple[int, bytes]:
     if _is_row(tail):
         return len(data), b"\n"
     # What a write that did not finish left behind. Alone in its file it must be beyond doubt.
-    if not _is_start(tail) or not (lines or len(tail) >= len(_START)):
+    if not _is_broken_off(tail) or not (lines or len(tail) >= len(_START)):
         raise ValueError(_FOREIGN)
     return len(data) - len(tail), b""
 
@@ -92,6 +103,46 @@ def _is_start(line: bytes) -> bool:
     """Whether the line begins as the recorder's lines do, as far as it goes."""
     head = line[: len(_START)]
     return _START.startswith(head[:9] + re.sub(rb"[0-9a-f]", b"0", head[9:73]) + head[73:])
+
+
+def _is_broken_off(line: bytes) -> bool:
+    """Whether the line is a row as the recorder writes it, all but some of its end.
+
+    Looking like the beginning of one is not enough: what follows may be somebody's own document.
+    """
+    if not _is_start(line):
+        return False
+    at, closers, first = len(_START), [b"}", b"}"], True  # what ends the row, and the answer in it
+    while at < len(line) and closers:
+        if line.startswith(closers[-1], at):
+            at, first = at + 1, False
+            closers.pop()
+            continue
+        if len(closers) == 1:  # nothing but its end follows the answer in a row
+            return False
+        if not first:
+            if line[at:] == b",":
+                return True
+            if not line.startswith(b", ", at):
+                return False
+            at += 2
+        if closers[-1] == b"}":
+            name = _NAME.match(line, at)
+            if name is None:
+                return _CUT_NAME.fullmatch(line, at) is not None
+            at = name.end()
+        opened = line[at : at + 1]
+        if opened in (b"{", b"["):
+            closers.append(b"}" if opened == b"{" else b"]")
+            at, first = at + 1, True
+            continue
+        value = _VALUE.match(line, at)
+        if _CUT_VALUE.fullmatch(line, at):
+            return True
+        if value is None:
+            return False
+        at, first = value.end(), False
+    return bool(closers)
 
 
 def _append(path: Path, line: bytes) -> None:
@@ -160,7 +211,7 @@ class ReplayBackend(ModelBackend):
                     raise ValueError
             except (ValueError, TypeError, KeyError, RecursionError):
                 # A last line that was only partly written costs that one answer.
-                if number == len(lines) and not data.endswith(b"\n") and _is_start(line):
+                if number == len(lines) and not data.endswith(b"\n") and _is_broken_off(line):
                     break
                 raise ValueError(f"recordings line {number} is not a recorded answer") from None
             self.answers[key] = answer

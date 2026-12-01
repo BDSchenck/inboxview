@@ -22,11 +22,11 @@ from inboxview.app import build_snapshot, triage
 from inboxview.ask import answer
 from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev, play
-from inboxview.draft import draft, outside, write_new
+from inboxview.draft import UnclearRecipient, draft, outside, write_new
 from inboxview.evaluate import evaluate_dev, load_cases, report
 from inboxview.mail import normalize_address
 from inboxview.manager import launch
-from inboxview.model import Action, Entry, Snapshot, snapshot_to_dict
+from inboxview.model import Action, Entry, Message, Snapshot, snapshot_to_dict
 from inboxview.render import (
     list_lines,
     list_rows,
@@ -159,6 +159,11 @@ def _check_locked(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             flag = "--" + option.replace("_", "-")
             parser.error(f"INBOXVIEW_LOCKED is set, so {flag} must be what {variable} says")
         setattr(args, option, None)  # what was checked is what is used
+    if args.out and not Path(args.out).is_absolute():
+        parser.error(
+            "INBOXVIEW_LOCKED is set, so --out must be an absolute path: "
+            "this session's own folder is temporary"
+        )
 
 
 def _find(snapshot: Snapshot, letter: str, root: Path, home: Path) -> Entry:
@@ -252,19 +257,34 @@ def _unread(shown: Snapshot) -> list[str]:
     return unread + [notice for notice in shown.notices if notice.startswith(partial)]
 
 
-def _ask(question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]) -> str:
+def _ask(
+    question: str, shown: Snapshot, backend: ModelBackend, own: frozenset[str]
+) -> tuple[str, int]:
+    """What to print, and the exit code: 3 if the question was not settled either way."""
     conversations = [e.conversation for e in shown.entries]
     found = answer(question, conversations, backend.raw, own=own, unread=_unread(shown))
     if found.refused:
         missing = [f"  not examined: {safe(each)}" for each in found.unexamined]
-        return "\n".join([found.reason, *missing])
+        look = f"; look at {', '.join(found.look_at)}" if found.look_at else ""
+        return "\n".join([found.reason + look, *missing]), 0 if found.settled else 3
     lines = []
     for claim in found.claims:
         sent = claim.message.sent_at
         when = f"{sent.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if sent else "undated"
         who = safe(claim.message.from_header) or "unknown sender"
         lines += [safe(claim.text), f"  “{safe(claim.quote)}”  {who}, {when}"]
-    return "\n".join(lines)
+    return "\n".join(lines), 0
+
+
+def _candidates(letter: str, messages: Sequence[Message]) -> str:
+    """Why there is no draft, and the people it could have been for."""
+    lines = [f"inboxview: no draft for {letter}: more than one person could be meant"]
+    for message in messages:
+        sent = message.sent_at
+        when = f"{sent.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if sent else "undated"
+        who = safe(message.from_header) or "unknown sender"
+        lines.append(f"  {who}  {when}  {safe(message.subject) or '(no subject)'}")
+    return "\n".join([*lines, "write to the one you mean yourself"])
 
 
 def _run(
@@ -304,7 +324,8 @@ def _run(
         print(_evaluate(judge) if judge else evaluate_dev())
         return 0
 
-    letter = words[1].lower() if len(words) > 1 and command != "ask" else ""
+    lettered = len(words) > 1 and command != "ask"
+    letter = words[1].lower() if lettered else ""
     action: tuple[Action, str] | None = None
     if command == "done":
         action = ("done", letter)
@@ -359,7 +380,7 @@ def _run(
                 ).snapshot
             else:
                 snapshot = look(action=action)
-            entry = _find(snapshot, letter, root, home) if letter else None
+            entry = _find(snapshot, letter, root, home) if lettered else None
         except UnknownLetterError as error:
             return _error(str(error), 2)
         if entry is not None and entry.conversation.letter != letter:
@@ -367,8 +388,9 @@ def _run(
             letter = entry.conversation.letter
         if command == "ask":
             assert judge is not None
-            print(_ask(words[1], snapshot, judge, own), file=given.out)
-            return 0
+            text, code = _ask(words[1], snapshot, judge, own)
+            print(text, file=given.out)
+            return code
         if command == "draft":
             assert judge is not None and entry is not None
             if joined:  # stdout is the draft and nothing else
@@ -376,10 +398,20 @@ def _run(
             out = Path(args.out) if args.out else None
             if out is not None and os.path.lexists(outside(out, root)):
                 return _error("that file already exists", 1)
-            text = draft(entry, own, judge.raw, args.body).text()
+            try:
+                made = draft(entry, own, judge.raw, args.body)
+            except UnclearRecipient as error:
+                print(_candidates(letter, error.candidates), file=sys.stderr)
+                return 2
+            if snapshot.skipped or snapshot.incomplete:
+                gap = "the mailbox could not be read completely, so newer mail may be missing"
+                print(f"inboxview: {gap}", file=sys.stderr)
+            if made.note:
+                print(f"inboxview: {made.note}", file=sys.stderr)
+            text = made.text()
             if out is not None:
                 write_new(out, root, text)
-                text = f"draft written to {safe(str(out))}\n"
+                text = f"draft written to {safe(str(out))}\nTo: {', '.join(made.to)}\n"
             print(text, end="", file=given.out)
             look(drafted=1)
             return 0

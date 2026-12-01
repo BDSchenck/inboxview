@@ -11,8 +11,26 @@ from typing import Any
 import pytest
 
 from inboxview import cli
-from inboxview.ask import ASK_SCHEMA, ASK_SYSTEM, REFUSAL, TOP, UNKNOWN, answer, retrieve
-from inboxview.claude import MAX_MESSAGES, MAX_WROTE, ModelBackend, UsageLimit
+from inboxview.ask import (
+    ASK_SCHEMA,
+    ASK_SYSTEM,
+    MAX_QUESTION,
+    REFUSAL,
+    TOP,
+    UNCHECKED,
+    UNKNOWN,
+    QuestionTooLong,
+    answer,
+    retrieve,
+)
+from inboxview.claude import (
+    MAX_HEADER,
+    MAX_HISTORY,
+    MAX_MESSAGES,
+    MAX_WROTE,
+    ModelBackend,
+    UsageLimit,
+)
 from inboxview.model import BackendError, Conversation, Message, Span
 
 PRICE = "The new price for kraft paper is 42 euros a roll."
@@ -47,8 +65,9 @@ def conv(*messages: Message) -> Conversation:
 
 
 class Model:
-    def __init__(self, *claims: Any, raw: Any = None) -> None:
-        self.reply: Any = {"claims": list(claims)} if raw is None else raw
+    def __init__(self, *claims: Any, raw: Any = None, elsewhere: Any = False) -> None:
+        given = {"claims": list(claims), "elsewhere": elsewhere}
+        self.reply: Any = given if raw is None else raw
         self.calls: list[tuple[str, str, str]] = []
 
     def __call__(self, system: str, schema: str, prompt: str) -> dict[str, Any]:
@@ -104,13 +123,68 @@ def test_unsupported_claims_are_dropped_and_the_rest_stay() -> None:
         None,
     ],
 )
-def test_nothing_left_is_a_refusal(bad: Any) -> None:
+def test_claims_that_fail_their_check_are_not_called_an_absence(bad: Any) -> None:
     result = answer(QUESTION, BOX, Model(bad))
-    assert (result.claims, result.refused, result.reason) == ((), True, "not in this mailbox")
+    assert (result.claims, result.refused, result.reason) == ((), True, UNCHECKED)
+    assert not result.settled and result.look_at == ("a", "a")
 
 
 def test_no_claims_is_a_refusal() -> None:
-    assert answer(QUESTION, BOX, Model()).refused
+    result = answer(QUESTION, BOX, Model())
+    assert (result.reason, result.settled, result.look_at) == ("not in this mailbox", True, ())
+
+
+@pytest.mark.parametrize("flag", [True, None, "false", 0])
+def test_only_a_plain_false_says_nothing_is_elsewhere(flag: Any) -> None:
+    by_subject = replace(conv(msg("s", "See attached.", subject="Order 4471")), letter="k")
+    result = answer("order number", [by_subject], Model(elsewhere=flag))
+    assert (result.reason, result.look_at) == (UNCHECKED, ("k",))
+
+
+def test_a_checked_claim_is_an_answer_whatever_else_is_elsewhere() -> None:
+    assert answer(QUESTION, BOX, Model(claim(), elsewhere=True)).settled
+
+
+def test_unsupported_claims_past_the_limit_are_not_an_absence() -> None:
+    assert answer(QUESTION, BOX, Model(*[claim("no")] * 9)).reason == UNCHECKED
+
+
+@pytest.mark.parametrize("field", ["to_header", "cc_header", "reply_to_header", "body"])
+@pytest.mark.parametrize("question", ["zebras?", "van zebras?"])
+def test_a_word_only_in_what_is_not_searched_is_not_called_absent(
+    field: str, question: str
+) -> None:
+    text = "Yes. zebras" if field == "body" else "zebras@x.example"
+    given: dict[str, Any] = {"body": "Yes.", field: text}
+    hiding = replace(msg("q", "Yes."), authored=(Span(0, 4),), **given)
+    other = replace(conv(msg("v", "The van.")), letter="v")
+    model = Model()
+    result = answer(question, [other, replace(conv(hiding), letter="q")], model)
+    assert (result.reason, result.look_at) == (UNCHECKED, ("q",))
+    assert len(model.calls) == ("van" in question)
+
+
+def test_a_word_that_was_searched_names_nothing_for_quoting_it_too() -> None:
+    quoted = replace(msg("q", "Yes. varnish"), authored=(Span(0, 4),))
+    boxes = [conv(msg("a", "varnish")), replace(conv(quoted), letter="q")]
+    assert answer("varnish", boxes, Model()).reason == REFUSAL
+
+
+@pytest.mark.parametrize("spaces", [1, 9])
+def test_a_question_is_shown_whole_or_not_taken(spaces: int) -> None:
+    fits = ("kraft " * 10 + "x" * MAX_QUESTION)[:MAX_QUESTION]
+    model = Model()
+    answer(fits.replace(" ", " " * spaces), BOX, model)
+    assert json.loads(model.calls[0][2])["question"] == fits
+    with pytest.raises(QuestionTooLong, match="1001 characters and the most is 1000"):
+        answer(fits + "x", BOX, model)
+    assert len(model.calls) == 1
+
+
+def test_a_question_too_long_is_refused_before_retrieval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("inboxview.ask._matching", lambda *_: pytest.fail("retrieved"))
+    with pytest.raises(QuestionTooLong):
+        answer("y" * (MAX_QUESTION + 1), BOX, Model())
 
 
 def test_a_quote_from_quoted_history_supports_nothing() -> None:
@@ -249,6 +323,39 @@ def test_a_message_too_long_to_show_whole_is_not_called_examined() -> None:
     assert refusal("varnish", long) == (UNKNOWN, ("the end of long messages in: a",))
 
 
+@pytest.mark.parametrize("field", ["subject", "from_header", "to_header", "cc_header"])
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_header_cut_short_is_not_called_examined(field: str, over: int) -> None:
+    # The word that retrieval matched on is the part that the model does not get to see.
+    size = MAX_HEADER + over
+    long = {field: "x" * (size - 8) + " varnish"}
+    body = "Hello." if field in ("subject", "from_header") else "varnish"
+    cut = conv(replace(msg("h", body), **long), replace(msg("i", "varnish"), **long))
+    expected = (UNKNOWN, ("the end of long headers in: a",)) if over else (REFUSAL, ())
+    assert refusal("varnish", cut) == expected
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_quoted_history_cut_short_is_not_called_examined(over: int) -> None:
+    quoted = "\n> " + "y" * (MAX_HISTORY - 2 + over) + "   \n"
+    body = "varnish" + quoted
+    long = replace(msg("h", body), authored=(Span(0, 7),))
+    expected = (UNKNOWN, ("the end of long quoted history in: a",)) if over else (REFUSAL, ())
+    assert refusal("varnish", conv(long)) == expected
+
+
+def test_a_long_header_where_nothing_matched_costs_no_absence() -> None:
+    other = replace(conv(msg("o", "garage", subject="van " * MAX_HEADER)), letter="b")
+    assert refusal("varnish", conv(msg("a", "varnish")), other) == (REFUSAL, ())
+
+
+def test_cuts_are_named_only_for_conversations_that_were_shown() -> None:
+    many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in "abcdef"]
+    last = replace(conv(msg("cg", "varnish came", subject="van " * MAX_HEADER)), letter="g")
+    found = refusal("varnish", *many, last)
+    assert found == (UNKNOWN, ("other matching conversations: g",))
+
+
 @pytest.mark.parametrize("question", ["varnish", "zebras"])
 def test_mail_that_was_not_read_is_not_called_absent(question: str) -> None:
     found = refusal(question, conv(msg("a", "varnish")), unread=("files: 1",))
@@ -306,9 +413,38 @@ def test_the_claim_is_printed_and_then_its_quote_with_who_and_when(ask: Any) -> 
     assert f"“{PRICE}”" in second and "Nadia Osei" in second and "2026-01-15 09:00 UTC" in second
 
 
+NOTHING = {"claims": [], "elsewhere": False}
+
+
 def test_a_refusal_is_printed_as_one(ask: Any) -> None:
-    assert ask({"claims": [claim("invented")]})[:2] == (0, "not in this mailbox\n")
-    assert ask({"claims": []}, "zebras")[:2] == (0, "not in this mailbox\n")
+    assert ask(NOTHING)[:2] == (0, "not in this mailbox\n")
+    assert ask(NOTHING, "zebras")[:2] == (0, "not in this mailbox\n")
+
+
+MISQUOTED = claim("The new prise for kraft paper is 42 euros a roll.")
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        {"claims": [MISQUOTED], "elsewhere": False},
+        {"claims": [], "elsewhere": True},
+        {"claims": []},
+    ],
+)
+def test_what_could_not_be_checked_exits_3_and_names_the_letters(
+    ask: Any, box: Path, given: Any
+) -> None:
+    said = "an answer may be there, but it could not be checked; look at a\n"
+    assert ask(given)[:2] == (3, said)
+    (box / "2.eml").write_bytes(HTML)
+    unread = "  not examined: messages without readable plain text: 1\n"
+    assert ask(given)[:2] == (3, said + unread)
+
+
+def test_a_question_too_long_is_said_to_be(ask: Any) -> None:
+    code, out, err = ask(NOTHING, "x" * 1001)
+    assert (code, out) == (1, "") and "1001 characters and the most is 1000" in err
 
 
 HTML = b"From: a@b.example\nContent-Type: text/html\n\n<b>x</b>"
@@ -328,15 +464,16 @@ def test_the_mail_that_was_not_read_is_stated(
     ask: Any, box: Path, raw: bytes, says: str, question: str
 ) -> None:
     (box / "2.eml").write_bytes(raw)
-    code, out, _ = ask({"claims": []}, question)
-    assert code == 0 and out == f"{UNKNOWN}\n  not examined: {says}\n"
+    code, out, _ = ask(NOTHING, question)
+    assert code == 3 and out == f"{UNKNOWN}\n  not examined: {says}\n"
 
 
 def test_a_mailbox_over_its_limits_was_not_all_examined(
     ask: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("inboxview.mail.MAX_FILES", 0)
-    out = ask({"claims": []}, "zebras")[1]
+    code, out, _ = ask(NOTHING, "zebras")
+    assert code == 3
     assert out == f"{UNKNOWN}\n  not examined: part of this mailbox, which was not read\n"
 
 

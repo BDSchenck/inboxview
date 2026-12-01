@@ -14,13 +14,23 @@ import pytest
 import inboxview
 from inboxview import cli
 from inboxview.claude import ModelBackend, UsageLimit
-from inboxview.draft import DRAFT_SCHEMA, DRAFT_SYSTEM, DraftRefused, draft, outside, write_new
+from inboxview.draft import (
+    DRAFT_SCHEMA,
+    DRAFT_SYSTEM,
+    DraftRefused,
+    UnclearRecipient,
+    draft,
+    outside,
+    write_new,
+)
 from inboxview.model import BackendError, Conversation, Decision, Entry, Evidence, Message, Span
 
 ME = "sam@paper.example"
 OWN = frozenset({ME, "sales@paper.example"})
 NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 ASK = "Can you approve the proof?"
+NEWS = "The boxes came today."
+ALICE, BOB = "alice@reed.example", "bob@reed.example"
 
 
 def msg(
@@ -50,9 +60,18 @@ def msg(
     return replace(base, **changes)
 
 
-def entry(*messages: Message, suspicious: bool = False, baseline: bool = False) -> Entry:
+def note(id: str, sender: str, hours: int = 2, **changes: Any) -> Message:
+    """A message that asks nothing."""
+    return msg(id, sender, hours, **{"body": NEWS, "authored": (Span(0, len(NEWS)),), **changes})
+
+
+def entry(
+    *messages: Message, suspicious: bool = False, baseline: bool = False, about: str = ""
+) -> Entry:
+    """A conversation decided by the message with the id in about, or else by its first."""
     shown = messages or (msg(),)
-    evidence = (Evidence("approval", shown[0].id, "body", 0, len(ASK), ASK),)
+    cited = next((m for m in shown if m.id == about), shown[0])
+    evidence = (Evidence("approval", cited.id, "body", 0, len(cited.body), cited.body),)
     decision = Decision("decide", "rules", "approval", evidence, suspicious, True)
     return Entry(
         Conversation("c1", "a", "r", shown), replace(decision, suspicious=baseline), decision
@@ -85,17 +104,62 @@ def test_a_reply_to_comes_before_the_sender() -> None:
     assert to(message) == ("desk@reed.example",)
 
 
-def test_the_latest_message_from_someone_else_counts() -> None:
-    old = msg("a", "old@reed.example", 9)
-    new = msg("b", "new@reed.example", 3)
-    mine = msg("c", "Sam@paper.example", 1)
-    assert to(old, new, mine) == to(new, old, mine) == ("new@reed.example",)
+@pytest.mark.parametrize("hours", [1, 9, None])
+def test_the_reply_goes_to_whom_the_decision_rests_on(hours: int | None) -> None:
+    sent = None if hours is None else NOW - timedelta(hours=hours)
+    asks = msg("a", ALICE, 5, subject="Proof")
+    news = note("b", BOB, sent_at=sent, subject="Boxes")
+    for messages in ((asks, news), (news, asks)):
+        made = draft(entry(*messages, about="a"), OWN, Model())
+        assert (made.to, made.subject) == ((ALICE,), "Re: Proof")
 
 
-def test_undated_mail_is_never_the_latest_and_a_tie_goes_to_the_later() -> None:
-    undated = msg("a", "undated@reed.example", sent_at=None)
-    assert to(msg("b"), undated) == ("n@reed.example",)
-    assert to(msg("a", "x@r.example"), msg("b", "y@r.example")) == ("y@r.example",)
+def test_a_newer_message_from_someone_else_is_mentioned_with_the_reason() -> None:
+    asks = msg("a", ALICE, 5, from_header=f"Alice <{ALICE}>")
+    news = note("b", BOB, 1, from_header=f"Bob\x1b[31m <{BOB}>")
+    said = draft(entry(asks, news), OWN, Model()).note
+    assert f"for Alice <{ALICE}>" in said and "explain a" in said
+    assert "newest mail in it is from Bob" in said and "\x1b" not in said
+    # Nothing to say when the same person, or only the owner, has written since.
+    for later in (note("b", ALICE.upper(), 1), note("b", ME, 1), note("b", BOB, 9)):
+        assert draft(entry(asks, later), OWN, Model()).note == ""
+
+
+def test_the_message_that_explains_it_is_answered_and_not_a_newer_one_of_theirs() -> None:
+    first, second = msg("a", ALICE, 5, subject="One"), msg("b", ALICE, 1, subject="Two")
+    assert draft(entry(first, second), OWN, Model()).subject == "Re: One"
+    assert draft(entry(first, second, about="b"), OWN, Model()).subject == "Re: Two"
+
+
+@pytest.mark.parametrize("about", ["a", "b"])
+@pytest.mark.parametrize("body", [None, "My own words."])
+def test_two_people_with_open_asks_get_no_draft(about: str, body: str | None) -> None:
+    model = Model()
+    with pytest.raises(UnclearRecipient) as refusal:
+        draft(entry(msg("a", ALICE, 5), msg("b", BOB, 1), about=about), OWN, model, body)
+    assert [m.sender for m in refusal.value.candidates] == [ALICE, BOB]
+    assert model.calls == []
+
+
+def test_an_open_ask_from_someone_the_decision_does_not_rest_on_gets_no_draft() -> None:
+    with pytest.raises(UnclearRecipient):
+        draft(entry(msg("a", ALICE, 5), note("b", BOB, 1), about="b"), OWN, Model())
+
+
+def test_an_answered_ask_is_nobodys_claim_on_the_reply() -> None:
+    asked = msg("a", ALICE, 9, mid="h-a")
+    reply = note("r", ME, 8, references=("h-a",), to=(ALICE,))
+    made = draft(entry(asked, reply, msg("b", BOB, 1), about="b"), OWN, Model())
+    assert made.to == (BOB,)
+
+
+def test_a_decision_that_rests_on_the_owners_words_needs_a_single_other_person() -> None:
+    mine = note("m", ME, 1)
+    made = draft(entry(note("a", ALICE, 5), note("c", ALICE, 3), mine, about="m"), OWN, Model())
+    assert made.to == (ALICE,)
+    with pytest.raises(UnclearRecipient) as refusal:
+        draft(entry(note("a", ALICE, 5), note("b", BOB, 3), mine, about="m"), OWN, Model())
+    assert [m.sender for m in refusal.value.candidates] == [ALICE, BOB]
 
 
 def test_the_user_is_never_a_recipient() -> None:
@@ -167,16 +231,18 @@ def prompted(*messages: Message) -> Any:
 
 
 def test_the_prompt_names_the_message_being_answered() -> None:
-    old, new = msg("a", "old@reed.example", 9), msg("b", "new@reed.example", 3)
+    old, new = msg("a", ALICE, 9), note("b", BOB, 3)
     data = prompted(old, new, msg("c", ME, 1))
-    assert data["answering"] == "m2" and "answering" in DRAFT_SYSTEM
-    assert "new@reed.example" in data["messages"][1]["from"]
+    assert data["answering"] == "m1" and "answering" in DRAFT_SYSTEM
+    assert ALICE in data["messages"][0]["from"]
 
 
 @pytest.mark.parametrize("after", [10, 11, 12, 30])
 def test_the_message_being_answered_is_always_in_the_prompt(after: int) -> None:
     mine = [msg(f"o{n}", ME, 1) for n in range(after)]
-    data = prompted(msg("old", "x@r.example", 99), msg("t"), *mine)
+    model = Model()
+    draft(entry(note("old", "x@r.example", 99), msg("t"), *mine, about="t"), OWN, model)
+    data = json.loads(model.calls[0][2])
     named = next(m for m in data["messages"] if m["id"] == data["answering"])
     assert "n@reed.example" in named["from"] and not named["yours"]
     assert len(data["messages"]) == min(12, after + 2)
@@ -392,6 +458,71 @@ def test_failures_print_no_draft(run: Any) -> None:
     code, out, err = run(Fake(UsageLimit("usage limit reached")), "draft", "a")
     assert (code, out) == (1, "") and "usage limit reached" in err
     assert run(Fake({"body": "Yes."}), "draft", "zz")[:2] == (2, "")
+
+
+def post(folder: Path, n: int, who: str, body: str) -> None:
+    """Message n of one conversation, each from a person at reed.example."""
+    parent = f"In-Reply-To: <{n - 1}@x.example>\r\n" if n > 1 else ""
+    head = (
+        f"From: {who} <{who.lower()}@reed.example>\r\nTo: {ME}\r\nSubject: Words of {who}\r\n"
+        f"Date: Thu, 15 Jan 2026 14:{n:02}:00 +0000\r\nMessage-ID: <{n}@x.example>\r\n{parent}"
+    )
+    (folder / f"{n}.eml").write_bytes(f"{head}\r\n{body}\r\n".encode())
+
+
+@pytest.fixture
+def talk(box: Path) -> Path:
+    (box / "proof.eml").unlink()
+    post(box, 1, "Alice", "Please approve the proof.")
+    post(box, 2, "Bob", "The boxes came today.")
+    return box
+
+
+def test_the_draft_is_to_the_person_explain_names(run: Any, talk: Path) -> None:
+    explained = run(None, "explain", "a")[1]
+    assert "from Alice <alice@reed.example>" in explained and "Words of Alice" in explained
+    code, out, err = run(Fake(AssertionError("asked")), "draft", "a", "--body", "Yes, approved.")
+    assert code == 0
+    assert out == "To: alice@reed.example\nSubject: Re: Words of Alice\n\nYes, approved.\n"
+    assert err == (
+        "inboxview: the draft is for Alice <alice@reed.example>, whose message explain a rests on; "
+        "the newest mail in it is from Bob <bob@reed.example>\n"
+    )
+
+
+def test_open_asks_from_two_people_print_both_and_no_draft(
+    run: Any, talk: Path, tmp_path: Path
+) -> None:
+    post(talk, 3, "Carol", "Which cover would you prefer?")
+    fake, path = Fake({"body": "Yes."}), tmp_path / "d.txt"
+    code, out, err = run(fake, "draft", "a", "--out", str(path))
+    assert (code, out, fake.calls, path.exists()) == (2, "", 0, False)
+    assert err.splitlines() == [
+        "inboxview: no draft for a: more than one person could be meant",
+        "  Alice <alice@reed.example>  2026-01-15 14:01 UTC  Words of Alice",
+        "  Carol <carol@reed.example>  2026-01-15 14:03 UTC  Words of Carol",
+        "write to the one you mean yourself",
+    ]
+    assert "0 drafts" in run(None, "triage")[1]
+
+
+def test_a_draft_from_a_mailbox_read_in_part_says_so(
+    run: Any, talk: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    whole = cli.build_snapshot
+    monkeypatch.setattr(cli, "build_snapshot", lambda *a, **k: replace(whole(*a, **k), skipped=1))
+    code, out, err = run(Fake(None), "draft", "a", "--body", "Yes.")
+    assert code == 0 and out.startswith("To: alice@reed.example\n")
+    assert "could not be read completely" in err and "may be missing" in err
+
+
+def test_a_draft_written_to_a_file_still_shows_who_it_is_to(
+    run: Any, talk: Path, tmp_path: Path
+) -> None:
+    path = tmp_path / "d.txt"
+    code, out, err = run(Fake(None), "draft", "a", "--body", "Yes.", "--out", str(path))
+    assert code == 0 and "To: alice@reed.example\n" in out and "for Alice" in err
+    assert path.read_text(encoding="utf-8").startswith("To: alice@reed.example\n")
 
 
 # Nothing can send

@@ -394,6 +394,40 @@ def test_a_question_from_a_refused_address_is_in_needs_you_and_suspicious(
     assert "address cannot be used safely  ·  from" in out and f"anna@{SHARP}" in out
 
 
+HISTORY = {
+    "quoted": "On Mon, 5 Jan 2026 Nadia wrote:\n> No reply needed.",
+    "unmarked": "On Mon, 5 Jan 2026 Nadia wrote:\nNo reply needed.",
+    "header block": "From: Nadia\nSent: Monday\n\nYou don't need to reply.",
+    "forwarded": "---------- Forwarded message ----------\nNo action required.",
+    "signature": "--\nNadia\nNo reply needed.",
+}
+
+
+@pytest.mark.parametrize("below", HISTORY)
+@pytest.mark.parametrize(
+    ("ask", "kind"),
+    [("Please approve the proof.", "decide"), ("Please send the file.", "reply")],
+)
+def test_no_reply_needed_below_what_the_sender_wrote_clears_nothing(
+    tmp_path: Path, below: str, ask: str, kind: str
+) -> None:
+    box = eml(tmp_path / "mail", ME, f"Nadia <{NADIA}>", f"{ask}\n\n{HISTORY[below]}")
+    decision = read(box, ME)
+    assert (decision.kind, decision.evidence[0].quote) == (kind, ask)
+
+
+def test_no_reply_needed_in_the_senders_own_words_counts_around_a_quote(tmp_path: Path) -> None:
+    body = "Please check the boxes.\n\n> When do they come?\n\nNo reply\nneeded."
+    assert read(eml(tmp_path / "mail", ME, f"Nadia <{NADIA}>", body), ME).kind == "fyi"
+
+
+def test_no_reply_wording_never_bridges_two_authored_spans() -> None:
+    body = "Please send it. No [quoted] reply needed"
+    cut = body.index("[")
+    split = replace(msg("m1"), body=body, authored=(Span(0, cut - 1), Span(cut + 9, len(body))))
+    assert judge(split).kind == "reply"
+
+
 def test_a_refused_sender_is_cited_by_the_from_header(tmp_path: Path) -> None:
     box = eml(tmp_path / "mail", ME, f"Anna <anna@{SHARP}>", "When is it due?")
     decision = read(box, ME)

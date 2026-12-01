@@ -20,7 +20,7 @@ from inboxview.model import (
 )
 
 # Changing any rule or phrase must change this, so that cached judgements are redone.
-RULES_VERSION = "2"
+RULES_VERSION = "3"
 
 # ---------------------------------------------------------------------------------------------------
 # Every phrase the rules know. All are matched case-insensitively within one sentence of one authored
@@ -187,6 +187,17 @@ class RulesBackend:
         )
 
 
+def open_asks(messages: tuple[Message, ...], own: frozenset[str]) -> tuple[Message, ...]:
+    """The messages that ask the user something and have had no answer, as the rules see it."""
+    mine = frozenset(address.casefold() for address in own)
+    suspects = {e.message_id for m in messages for e in _suspicion(m, mine)}
+    return tuple(
+        m
+        for m in messages
+        if _ask(m, mine) is not None and _answer(m, messages, mine, suspects) is None
+    )
+
+
 def _judge(messages: tuple[Message, ...], own: frozenset[str], suspects: set[str]) -> Decision:
     asks = [ask for m in messages if (ask := _ask(m, own)) is not None]
     answers = {
@@ -272,7 +283,7 @@ def _ask(message: Message, own: frozenset[str]) -> _Ask | None:
     if _is_program(message):
         return None
     asks = list(_clauses(message)) or list(_lone_courtesy(message))
-    if _NO_REPLY.search(_straight(message.body)):
+    if _declines_reply(message):
         asks = [(e, is_question) for e, is_question in asks if is_question]
     if not asks:
         return None
@@ -325,6 +336,12 @@ def _lone_courtesy(message: Message) -> Iterator[tuple[Evidence, bool]]:
     if all(span in asked or _words(message.body[span[0] : span[1]]) <= 3 for span in said):
         for start, end in asked:
             yield _around(message, "body", "question", start, end, end), True
+
+
+def _declines_reply(message: Message) -> bool:
+    """Whether the sender says no reply is needed. What they quote does not speak for them."""
+    written = (message.body[span.start : span.end] for span in message.authored)
+    return any(_NO_REPLY.search(_straight(text)) for text in written)
 
 
 def _words(text: str) -> int:

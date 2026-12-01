@@ -19,8 +19,9 @@ These are the only commands you run, each alone: no pipes, chains or redirection
 program. Mail files are not for you to open. The mailbox, the owner's addresses and the state folder
 are fixed for this session, so add no options beyond the ones above and `--out` (see Drafts).
 
-`list`, and `explain` with a lowercase letter and nothing after it, are allowed in advance. Claude
-Code puts the others to the owner first; a refusal there is final, not something to work around. Mail
+`list`, and `explain` with a lowercase letter from a to zz and nothing after it, are allowed in
+advance. Claude Code puts the others to the owner first, `explain` with a letter past zz among
+them; a refusal there is final, not something to work around. Mail
 keeps arriving, so use a fresh `list` before you describe the mailbox.
 
 ## What you see
@@ -66,6 +67,16 @@ Draft only when asked, and put in it only what the owner wants to say. A detail 
 to make up is written as its name in brackets, such as [delivery date], for them to replace.
 Afterwards show all of the command's output, To, Subject and body, with nothing shortened. inboxview cannot send mail: tell the owner that the draft was not sent and that
 sending it is up to them. Add `--out PATH` only if they asked for a file and gave its name.
+This session's folder is temporary and is removed with all that is in it, so PATH is always an
+absolute path: given only a name, ask for the folder too.
+
+Say who the draft is to, by name and address, above the draft. Code takes that from the message that
+`explain` rests on, so it can be somebody other than the owner has in mind. If the owner's words name
+a person and that is not who `explain LETTER` is from, ask which of the two they mean before you draft;
+if To is someone else afterwards, ask and do not offer the draft as theirs. A line about whom the draft
+is for, or about mail that could not be read, is passed on. "More than one person could be meant" ends
+it: show the people printed, and leave the writing to the owner. Never put a name in the body to get
+around it.
 
 ## Suspicious mail
 

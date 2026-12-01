@@ -166,6 +166,95 @@ def test_a_file_that_is_not_a_recording_is_refused_untouched(tmp_path: Path, tex
     refused(path)
 
 
+ROW = f'{{"key": "{HEX}", "answer": {json.dumps(ANSWER)}}}'
+EXPORT = ROW[:-1] + ', "model": "claude-haiku-5-5"}'
+
+
+@pytest.mark.parametrize("earlier", ["", ROW + "\n"])
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n", " ", " \n\n", "\nnote", " note"])
+@pytest.mark.parametrize(
+    "document",
+    [
+        EXPORT,
+        ROW[:-1] + ', "answer2": {}}',
+        f'{{"key": "{HEX}", "answer": {{}}, "model": "m"}}',
+        json.dumps(json.loads(EXPORT), indent=2),
+        f"[{ROW}]",
+        "{}",
+        "3",
+        '"text"',
+    ],
+)
+def test_a_complete_document_that_is_not_a_row_is_refused_however_it_ends(
+    tmp_path: Path, document: str, ending: str, earlier: str
+) -> None:
+    path = tmp_path / "export.json"
+    path.write_bytes((earlier + document + ending).encode())
+    refused(path)
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_a_document_put_there_after_the_check_is_not_written(tmp_path: Path, ending: str) -> None:
+    path = tmp_path / "r.jsonl"
+    backend = RecordingBackend(Fake(ANSWER), path)
+    path.write_bytes((EXPORT + ending).encode())
+    with pytest.raises(BackendError, match="recorded"):
+        backend.raw("s", "{}", "p")
+    assert path.read_bytes() == (EXPORT + ending).encode()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        ROW[:-1] + ", ",
+        ROW[:-1] + ', "model": "cl',
+        ROW[:-2] + ", }",
+        ROW + "x",
+        ROW + ROW[:80],
+        f'{{"key": "{HEX}", "answer": {{my own notes',
+        f'{{"key": "{HEX}", "answer": {{"a":1',
+        f'{{"key": "{HEX}", "answer": {{"a": tru3',
+        f'{{"key": "{HEX}", "answer": {{"a": 01',
+        f'{{"key": "{HEX}", "answer": {{"a": "café',
+        f'{{"key": "{HEX}", "answer": {{"a": "\\x',
+        f'{{"key": "{HEX}", "answer": {{"a": [1, ]',
+        f'{{"key": "{HEX}", "answer": {{"a": [1}}',
+    ],
+)
+@pytest.mark.parametrize("earlier", ["", ROW + "\n"])
+def test_a_tail_the_recorder_could_not_have_begun_is_refused(
+    tmp_path: Path, tail: str, earlier: str
+) -> None:
+    path = tmp_path / "other.txt"
+    path.write_bytes((earlier + tail).encode())
+    refused(path)
+    with pytest.raises(ValueError, match="not a recorded answer"):
+        ReplayBackend(path, "m")
+
+
+def test_a_row_cut_anywhere_is_recovered(tmp_path: Path) -> None:
+    answer: dict[str, Any] = {
+        "": "",
+        'q"\\': 'café \U0001f600 "x" \\ \n\t\x7f',
+        "n": [0, -1, 10, 1.5, -0.25, 1e-07, 1e22, float("nan"), float("-inf"), float("inf")],
+        "b": [True, False, None, [], {}, [[{}], {"k": []}]],
+    }
+    path = tmp_path / "r.jsonl"
+    first = recorded(path, "a")
+    RecordingBackend(Fake(answer), path).raw("s", "{}", "b")
+    row = path.read_bytes()[len(first) : -1]
+    for cut in range(1, len(row)):
+        path.write_bytes(first + row[:cut])
+        check_recordings(path, None)
+        assert len(ReplayBackend(path, "m").answers) == 1
+        # Alone in its file, a row is the recorder's only once its answer has begun.
+        path.write_bytes(row[:cut])
+        if cut >= len(replay._START):
+            check_recordings(path, None)
+        else:
+            refused(path)
+
+
 def test_a_folder_is_refused_and_a_new_file_or_a_recording_is_not(tmp_path: Path) -> None:
     refused(tmp_path)
     check_recordings(tmp_path / "new.jsonl", None)
