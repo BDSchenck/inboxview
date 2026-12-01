@@ -23,7 +23,7 @@ from inboxview.model import (
 )
 from inboxview.replay import ReplayMiss
 from inboxview.rules import ASK_RULES, RulesBackend
-from inboxview.state import NotAsked, fingerprint, transact
+from inboxview.state import PARTLY_SEEN, NotAsked, fingerprint, transact
 from inboxview.threads import group_messages
 
 
@@ -104,8 +104,8 @@ def triage(
         return build_snapshot(root, state_home=state_home, own=own, backend=judge, now=now)
 
     # Where the user has used done or show, no answer could change the outcome: none is asked for.
-    entries = look(RulesBackend()).entries
-    pending = [e.conversation for e in entries if e.decision.actor == "rules"]
+    first = look(RulesBackend())
+    pending = [e.conversation for e in first.entries if e.decision.actor == "rules"]
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     pending.sort(key=lambda c: max(m.sent_at or oldest for m in c.messages), reverse=True)
     pending = pending[:limit]
@@ -125,6 +125,11 @@ def triage(
         if stopped:
             break
     snapshot = look(_Collected(backend.name, answers))
+    # The first look dropped an earlier answer. Unless a new one came, that is why the rules' stands.
+    given = {r for r, found in answers.items() if not isinstance(found, BackendError)}
+    unanswered = {c.letter for e in first.entries if (c := e.conversation).revision not in given}
+    why = [n for n in first.notices if PARTLY_SEEN in n and n.partition(":")[0] in unanswered]
+    snapshot = replace(snapshot, notices=(*snapshot.notices, *why))
     left = len(pending) - len(answers)
     if stopped:
         notice = f"{backend.name} stopped: {stopped}; the rules' answer stands for {left}"

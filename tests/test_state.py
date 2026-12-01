@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from inboxview import state
+from inboxview.claude import Judged
 from inboxview.model import (
     Action,
     Activity,
@@ -35,6 +36,7 @@ OWN = frozenset({ME})
 NOW = datetime(2026, 1, 15, 16, 0, tzinfo=timezone.utc)
 ASK = "When is it due?"
 TELL = "The boxes arrived."
+APPROVE = "Please approve the proof."
 
 Group = tuple[Message, ...]
 Result = tuple[tuple[Entry, ...], tuple[Activity, ...], Today, tuple[str, ...]]
@@ -399,6 +401,35 @@ def test_a_failed_backend_leaves_the_rules_answer_and_is_tried_again(
     assert decided(box.run((msg("m1", TELL),), backend=backend))[:2] == ("decide", "claude")
 
 
+class Whole(Proposer):
+    """One that says it saw everything."""
+
+    def judge(self, conversation: Conversation, *, own: frozenset[str]) -> Decision:
+        d = super().judge(conversation, own=own)
+        return Judged(d.kind, d.actor, d.reason, d.evidence, False, False, ())
+
+
+def test_only_one_that_says_it_saw_everything_may_clear(box: Box, tmp_path: Path) -> None:
+    group = (msg("m1", APPROVE),)
+    silent = box.run(group, backend=Proposer("fyi", APPROVE))
+    assert decided(silent)[:2] == ("decide", "rules") and state.PARTLY_SEEN in silent[3][0]
+    whole = Box(tmp_path, "b").run(group, backend=Whole("fyi", APPROVE))
+    assert decided(whole)[:2] == ("fyi", "claude") and whole[3] == ()
+
+
+def test_an_old_clearing_on_part_does_not_agree_to_a_call_when_joined(box: Box) -> None:
+    apart = ((msg("m1", APPROVE),), (msg("m2", APPROVE),))
+    cleared = box.run(*apart, backend=Whole("fyi", APPROVE))
+    assert [e.decision.actor for e in cleared[0]] == ["claude", "claude"]
+    box.run(*apart, action=("done", "b"))
+    saved = json.loads(box.file.read_bytes())
+    del saved["threads"]["c1"]["cache"]["whole"]
+    box.file.write_text(json.dumps(saved))
+    joined = box.run((msg("m1", APPROVE), msg("m2", APPROVE)))
+    assert decided(joined)[:2] == ("decide", "rules")
+    assert "b joined a" in joined[3][0]
+
+
 # Judgements while part of a conversation is away
 
 BOTH = (msg("m1", TELL), msg("m2", TELL))
@@ -455,6 +486,71 @@ def test_kept_judgements_are_few(box: Box) -> None:
         box.run(group[:size], backend=Proposer("decide"), incomplete=True)
     (thread,) = json.loads(box.file.read_bytes())["threads"].values()
     assert len(thread["kept"]) == state.MAX_KEPT
+
+
+PARTS = tuple(msg(f"m{i}", TELL) for i in range(8))
+
+
+@pytest.mark.parametrize("incomplete", [True, False])
+def test_answers_on_parts_do_not_push_out_the_one_on_the_whole(box: Box, incomplete: bool) -> None:
+    complete = box.run(PARTS, backend=Proposer("decide"))
+    for size in range(7, 0, -1):
+        box.run(PARTS[:size], backend=Proposer("reply"), incomplete=incomplete)
+    (thread,) = json.loads(box.file.read_bytes())["threads"].values()
+    assert len(thread["kept"]) == state.MAX_KEPT
+    back = box.run(PARTS)
+    assert back[0] == complete[0] and decided(back)[:2] == ("decide", "claude")
+
+
+def test_after_a_deletion_the_whole_is_what_is_left(box: Box) -> None:
+    box.run((*PARTS, msg("m9", TELL)), backend=Proposer("reply"))
+    rest = box.run(PARTS, backend=Proposer("decide"))
+    for size in range(7, 0, -1):
+        box.run(PARTS[:size], backend=Proposer("reply"), incomplete=True)
+    assert box.run(PARTS)[0] == rest[0]
+
+
+def test_the_whole_is_the_latest_one_after_a_new_message(box: Box) -> None:
+    box.run(PARTS[:7], backend=Proposer("reply"))
+    complete = box.run(PARTS, backend=Proposer("decide"))
+    # The old whole is only a part now, and looking at it again does not make it the whole.
+    for size in (7, 6, 5, 4, 3, 2, 1):
+        box.run(PARTS[:size], backend=Proposer("reply"), incomplete=True)
+    assert box.run(PARTS)[0] == complete[0]
+
+
+def crowd(box: Box) -> None:
+    """More answers on parts than are kept, the newest on the smallest part."""
+    for size in range(6, 0, -1):
+        box.run(PARTS[:size], backend=Proposer("reply"), incomplete=True)
+
+
+def test_the_whole_is_the_latest_one_after_several_deletions(box: Box) -> None:
+    group = (*PARTS, msg("m9", TELL), msg("ma", TELL))
+    for size in (10, 9, 8):
+        box.run(group[:size], backend=Proposer("reply"))
+    rest = box.run(PARTS[:7], backend=Proposer("decide"))
+    crowd(box)
+    assert box.run(PARTS[:7])[0] == rest[0]
+
+
+def test_a_whole_that_has_become_a_part_gives_way_to_the_later_whole(box: Box) -> None:
+    box.run((*PARTS[:7], msg("m9", TELL)), backend=Proposer("reply"))
+    box.run(PARTS[:7], backend=Proposer("reply"))
+    complete = box.run(PARTS, backend=Proposer("decide"))
+    box.run(PARTS[:7], incomplete=True)  # m9 is deleted, and the eighth cannot be read
+    crowd(box)
+    assert box.run(PARTS)[0] == complete[0]
+
+
+def test_an_answer_on_a_part_from_an_older_file_is_not_taken_for_the_whole(box: Box) -> None:
+    complete = box.run(PARTS, backend=Proposer("decide"))
+    box.run(PARTS[:7], backend=Proposer("reply"), incomplete=True)
+    saved = json.loads(box.file.read_bytes())
+    del saved["threads"]["c1"]["cache"]["away"]
+    box.file.write_text(json.dumps(saved))
+    crowd(box)
+    assert box.run(PARTS)[0] == complete[0]
 
 
 # The file

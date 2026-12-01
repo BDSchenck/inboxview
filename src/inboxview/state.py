@@ -15,6 +15,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin, get_type_hints
 
+from inboxview.claude import Judged
 from inboxview.model import (
     WAITING,
     Action,
@@ -41,6 +42,7 @@ MAX_ACTIVITY = 32
 MAX_REASON = 200
 MAX_KEPT = 4
 LOCK_TIMEOUT = 2.0
+PARTLY_SEEN = "may not clear what was not seen in full"
 
 
 class StateError(OSError):
@@ -76,10 +78,20 @@ class _Cache:
     policy_key: str
     baseline: Decision
     proposal: Decision | None  # another backend's accepted answer
+    # Whether the proposal was made on all of the conversation. Files from before this do not say.
+    whole: bool = False
+    # What of the conversation was away when this was last the judgement.
+    away: Literal["nothing", "deleted", "unread"] = "unread"
+
+    @property
+    def overreaches(self) -> bool:
+        """Whether the proposal clears what its backend is not known to have seen in full."""
+        proposal = self.proposal
+        return proposal is not None and not self.whole and _clears(self.baseline, proposal)
 
     @property
     def decision(self) -> Decision:
-        return self.proposal or self.baseline
+        return self.baseline if self.overreaches else self.proposal or self.baseline
 
 
 @dataclass
@@ -385,6 +397,12 @@ def _refresh(
     old = thread.cache
     key = _policy_key(own, backend.name)
     for cache in (old, *thread.kept):
+        if cache and cache.revision == conversation.revision and cache.overreaches:
+            notices.append(
+                f"{thread.letter}: kept the rules' answer (an earlier one {PARTLY_SEEN})"
+            )
+            break
+    for cache in (old, *thread.kept):
         if cache is not None and _still_good(cache, conversation, own, backend):
             _keep(thread, cache)
             effective = _apply(cache.decision, thread.override)
@@ -394,10 +412,11 @@ def _refresh(
     baseline = RulesBackend().judge(conversation, own=own)
     if not _grounded(conversation, baseline):
         raise BackendError("the rules cited words that are not in the message")
-    proposal = None
+    proposal, whole = None, False
     if backend.name != "rules":
         try:
-            proposal = _accept(conversation, baseline, backend.judge(conversation, own=own))
+            answer = backend.judge(conversation, own=own)
+            proposal, whole = _accept(conversation, baseline, answer), _saw_all(answer)
         except NotAsked:
             rules = RulesBackend()
             return _refresh(state, thread, conversation, previous, own, rules, at, notices)
@@ -409,7 +428,7 @@ def _refresh(
             key = _policy_key(own, "rules")
     if proposal is not None or backend.name == "rules":
         state.judged += 1
-    cache = _Cache(conversation.revision, key, baseline, proposal)
+    cache = _Cache(conversation.revision, key, baseline, proposal, whole)
     _keep(thread, cache)
     effective = _apply(cache.decision, thread.override)
     if old is None or old.revision != conversation.revision or previous != effective:
@@ -424,6 +443,7 @@ def _still_good(
     names = {backend.name, *(("claude", "replay") if cache.proposal else ())}
     return (
         cache.revision == conversation.revision
+        and not cache.overreaches
         and cache.policy_key in {_policy_key(own, name) for name in names}
         and _grounded(conversation, cache.baseline)
         and _grounded(conversation, cache.decision)
@@ -437,7 +457,15 @@ def _keep(thread: _Thread, cache: _Cache) -> None:
     """
     others = [c for c in (thread.cache, *thread.kept) if c and c.proposal]
     others = [c for c in others if c.revision != cache.revision]
+    # The latest on a complete conversation stays, however many on parts of it came since. A message
+    # gone from the listing may have been deleted or only missed, so the latest of each kind does.
+    latest = {c.away: c.revision for c in reversed(others) if c.away != "unread"}.values()
+    others.sort(key=lambda c: c.revision not in latest)  # a stable sort: otherwise the newest first
     thread.kept = others[:MAX_KEPT] if thread.absent else []
+    if any(thread.absent.values()):
+        cache.away = "unread"
+    else:
+        cache.away = "deleted" if thread.absent else "nothing"
     thread.cache = cache
 
 
@@ -450,6 +478,14 @@ def _grounded(conversation: Conversation, decision: Decision) -> bool:
     return bool(evidence) and all(validate_evidence(conversation, e) for e in evidence)
 
 
+def _clears(baseline: Decision, proposal: Decision) -> bool:
+    return baseline.kind in WAITING and proposal.kind not in WAITING
+
+
+def _saw_all(answer: Decision) -> bool:
+    return isinstance(answer, Judged) and not answer.cut
+
+
 def _accept(conversation: Conversation, baseline: Decision, proposal: Decision) -> Decision:
     if proposal.kind not in get_args(Kind):
         raise BackendError("unknown class")
@@ -459,6 +495,9 @@ def _accept(conversation: Conversation, baseline: Decision, proposal: Decision) 
         raise BackendError("quote not in the message")
     if baseline.protected and proposal.kind not in WAITING:
         raise BackendError("may not clear a direct question")
+    if _clears(baseline, proposal) and not _saw_all(proposal):
+        cut = proposal.cut if isinstance(proposal, Judged) else ()
+        raise BackendError(f"{PARTLY_SEEN}: {', '.join(cut) or 'it did not say what it saw'}")
     flags = tuple(e for e in baseline.evidence if e.rule in SUSPICION_RULES)
     evidence = tuple(e for e in proposal.evidence if e not in flags) + flags
     return replace(
