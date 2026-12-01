@@ -145,7 +145,9 @@ the set has been looked at since. It says little about your own mail.
 - Quotes are whitespace-normalized: line breaks and runs of spaces are shown as one space.
 - A quote proves that words are in a message, not what they mean. Claude can quote correctly and
   still be wrong.
-- From and Date headers are claims. The `suspicious` flag checks only lookalikes of your own
-  domains and an internal sender with an outside Reply-To.
+- From and Date headers are claims. The `suspicious` flag covers little: lookalikes of your own
+  domains, your own domain in the name of an outside sender, an internal sender with an outside
+  Reply-To, and some requests from or to an address that cannot be used safely. Mailing lists that
+  put your domain in the name are flagged too.
 - A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.
 - Unreadable or oversized files are skipped and counted at the top of the screen.

@@ -82,8 +82,10 @@ and [SECURITY.md](SECURITY.md).
 - macOS is untested. The manager session was not tried by hand.
 - A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.
 - `draft` will address it like any other sender. Check the address before you send.
-- From and Date headers are claims. The `suspicious` flag checks only lookalikes of your own domains
-  and an internal sender with an outside Reply-To.
+- From and Date headers are claims. The `suspicious` flag covers little: lookalikes of your own
+  domains, your own domain in the name of an outside sender, an internal sender with an outside
+  Reply-To, and some requests from or to an address that cannot be used safely. Mailing lists that
+  put your domain in the name are flagged too.
 - A strict parser refuses some sloppy but harmless From headers, and counts them.
 - `ask` is a word search and can miss. Finding nothing is not proof that there is nothing.
 - A quote proves that words are in a message, not what they mean. Claude can quote correctly and

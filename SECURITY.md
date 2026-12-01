@@ -27,7 +27,8 @@ to you, so anybody can write to the model.
   sort a conversation wrongly, quote correctly and conclude wrongly, or word a draft badly. Claude can
   clear a conversation that the rules do not protect. Read a draft before you send it.
 - From and Reply-To headers are claims, and nothing here verifies them. The `suspicious` mark covers
-  lookalikes of your own domains and an inside sender with an outside Reply-To, and nothing more.
+  lookalikes of your own domains, your own domain in the name of an outside sender, an inside sender
+  with an outside Reply-To, and some requests from or to an address that cannot be used safely.
 - The state folder holds short quotes from your mail, unencrypted. Files are created for your user
   only where the system supports it.
 - Settings managed by an organisation, proxies and certificates in your environment still apply.
