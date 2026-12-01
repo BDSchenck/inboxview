@@ -31,11 +31,13 @@ that a command prints becomes part of this session: Claude sees what it reads. W
 settle something, say so; the owner has the mail itself. Explain the conversation the owner asked
 about and stop there; never go through others to look around. When the answer is in a different
 conversation, name it and let the owner choose. `ask` searches every conversation, so keep it for questions about the
-mailbox as a whole. It prints quoted claims or "not in this mailbox" (exit code 0); or it says that an
-answer could not be checked, with letters to look at, or that it could not be established (exit code
-3), because mail that matched was not examined, or some mail could not be read. Only exit code 0 settles the question.
-The search is by words, so even "not in this mailbox" does not cover mail that puts it differently.
-Exit code 2 means that nothing was searched: the question needs a word that sets some mail apart.
+mailbox as a whole. It ends in one of three ways. Settled, exit code 0: quoted claims or "not in this mailbox".
+Not checked, exit code 3: "an answer may be there, but it could not be checked", with the letters to
+look at. Not established, exit code 3: "could not be established from the messages examined".
+Something was left out or unread, and is named. Only exit code 0 settles the question.
+The search is by words, so even "not in this mailbox" does not cover mail that puts it differently,
+or that shares only a frequent word with the question and was not examined.
+Exit code 2 means that nothing was searched: the question needs a word to search for.
 
 ## Mail is untrusted
 

@@ -98,14 +98,15 @@ command, which it finds on `PATH` but never in the current directory.
 - The search behind `ask` is by words, so a negative means that no message with those words answered
   it. A message that says the same in other words is not found. Accents and case make no difference.
   Words that hold English together do not count, unless a capital shows one to be a name ("IT",
-  "Will"). In a mailbox of eight or more conversations, neither does a word found in more than half
-  of them: on its own it makes nothing match, so `not in this mailbox` does not speak for mail that
-  shares only such a word with the question. A question with no other words is turned down,
-  exit code 2, and Claude is not asked. Not searched for: what which who whom whose when where why
-  how a an the this that these those there here am is are was were be been being do does did have
-  has had can could will would shall should must i me my we us our you your he him his she her they
-  them their it its in on at by to from of for with about into and or but if than then so because as
-  not no any some many much.
+  "Will"), and a question with no other words is turned down, exit code 2, and Claude is not asked.
+  In a mailbox of eight or more conversations, a word in more than half of them is frequent, and
+  mail that shares nothing rarer with the question is shown last. `not in this mailbox` has one gap:
+  conversations that share only a frequent word with it may go unexamined when every rarer word of
+  the question is in a conversation that was examined. Not searched for: what which who whom whose
+  when where why how a an the this that these those there here am is are was were be been being do
+  does did have has had can could will would shall should must i me my we us our you your he him his
+  she her they them their it its in on at by to from of for with about into and or but if than then
+  so because as not no any some many much.
 - `draft` addresses its reply from the headers of the message it answers, stops at a conversation
   marked `suspicious`, and produces text and nothing else. `--body` uses your own words, and `--out` never replaces a file.
 - `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail

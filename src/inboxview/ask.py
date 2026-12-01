@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -98,15 +97,8 @@ class QuestionTooLong(ValueError):
     """What was asked would not be shown to the model in full."""
 
 
-class NoSearchableWords(SystemExit):
-    """Nothing in what was asked can tell one conversation from another. Like argparse's, exit 2."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(2)
-        self.message = message
-
-    def __str__(self) -> str:
-        return self.message
+class NoSearchableWords(ValueError):
+    """What was asked is made of function words only, so there is nothing to search for."""
 
 
 def _plain(text: str) -> str:
@@ -155,28 +147,40 @@ def _docs(
     return [Counter(w for m in c.messages for w in words(m)) for c in conversations]
 
 
+@dataclass(frozen=True, slots=True)
+class _Match:
+    conversation: Conversation
+    words: frozenset[str]  # the words of the question that are in it
+
+
 def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
     """The best few of the conversations that share the question's words."""
-    return _matching(_terms(question), conversations)[:TOP]
+    found = _matching(_terms(question), conversations)[:TOP]
+    return [match.conversation for match in found]
 
 
-def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Every conversation that a term picks out, best first, by BM25 over all the terms."""
+def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[_Match]:
+    """Every conversation with a term in it, best first, by BM25 over all the terms.
+
+    Those with none but frequent terms come after all the others.
+    """
     docs = _docs(conversations, _searched)
     frequent = _frequent(terms, docs)
     average = sum(d.total() for d in docs) / len(docs) if docs else 0
     known = {term: sum(term in doc for doc in docs) for term in terms}
     ranked = []
     for index, doc in enumerate(docs):
-        if not any(t in doc and t not in frequent for t in terms):
+        words = frozenset(t for t in terms if t in doc)
+        if not words:
             continue
         value = 0.0
-        for term in (t for t in terms if t in doc):
+        for term in sorted(words):
             rarity = math.log(1 + (len(docs) - known[term] + 0.5) / (known[term] + 0.5))
             length = 1.2 * (0.25 + 0.75 * doc.total() / average)
             value += rarity * doc[term] * 2.2 / (doc[term] + length)
-        ranked.append((-value, index))
-    return [conversations[index] for _, index in sorted(ranked)]
+        ranked.append((words <= frequent, -value, index, words))
+    ranked.sort(key=lambda each: each[:3])
+    return [_Match(conversations[index], words) for _, _, index, words in ranked]
 
 
 def answer(
@@ -194,15 +198,19 @@ def answer(
             f"the question has {len(question)} characters and the most is {MAX_QUESTION}; shorten it"
         )
     terms = _terms(question)
-    if not _telling(terms, conversations):
-        message = (
-            "the question has no searchable words, only ones found almost everywhere; add others"
+    if not terms:
+        raise NoSearchableWords(
+            "the question has no searchable words; add some that say what it is about"
         )
-        print(f"inboxview: {message}", file=sys.stderr)
-        raise NoSearchableWords(message)
     matching = _matching(terms, conversations)
-    found = matching[:TOP]
-    hidden = _unsearched(terms, conversations)
+    found = [match.conversation for match in matching[:TOP]]
+    frequent = _everywhere(terms, conversations)
+    due = matching
+    if _covered(frozenset(terms) - frequent, matching[:TOP]):
+        due = [match for match in matching if not match.words <= frequent]
+        hidden = _unsearched(frozenset(terms) - frequent, conversations)
+    else:
+        hidden = _unsearched(frozenset(terms), conversations)
     if not found:
         return _refusal(unread, hidden)
     ids: dict[str, Message] = {}
@@ -220,7 +228,7 @@ def answer(
     claims = tuple(claim for claim in checked if claim is not None)
     if claims:
         return Answer(claims, False, "")
-    unexamined = [*_left_out(matching, found), *unread]
+    unexamined = [*_left_out([match.conversation for match in due], found), *unread]
     # Only "no claims and nothing elsewhere" is the model finding nothing. A claim that failed its
     # check may still be true, and what stands outside the authored words cannot be quoted at all.
     if given or reply.get("elsewhere") is not False:
@@ -236,21 +244,29 @@ def _refusal(unexamined: Sequence[str], look_at: Sequence[Conversation] = ()) ->
     return Answer((), True, UNKNOWN if unexamined else REFUSAL, tuple(unexamined))
 
 
-def _unsearched(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Conversations with a term that is only in what retrieval does not search."""
-    searched = {w for doc in _docs(conversations, _searched) for w in doc}
-    rest = _docs(conversations, _rest)
-    wanted = set(terms) - searched - _frequent(terms, rest)
-    return [c for c, d in zip(conversations, rest, strict=True) if any(w in d for w in wanted)]
+def _covered(rarer: frozenset[str], shown: Sequence[_Match]) -> bool:
+    """Whether there are rarer words and each is in a conversation that the model saw in full.
+
+    Only then may conversations with none but frequent words go unexamined and cost no negative.
+    """
+    whole = [m for m in shown if not _left_out([m.conversation], [m.conversation])]
+    return bool(rarer) and all(any(word in m.words for m in whole) for word in rarer)
 
 
-def _telling(terms: Sequence[str], conversations: Sequence[Conversation]) -> bool:
-    """Whether some term can tell conversations apart, or is in none of them."""
+def _everywhere(terms: Sequence[str], conversations: Sequence[Conversation]) -> frozenset[str]:
+    """The frequent terms, and those that are frequent in what retrieval does not search."""
     docs = _docs(conversations, _searched)
     searched = {w for doc in docs for w in doc}
     elsewhere = [t for t in terms if t not in searched]
-    useless = _frequent(terms, docs) | _frequent(elsewhere, _docs(conversations, _rest))
-    return any(t not in useless for t in terms)
+    rest = _docs(conversations, _rest)
+    return frozenset(_frequent(terms, docs) | _frequent(elsewhere, rest))
+
+
+def _unsearched(terms: frozenset[str], conversations: Sequence[Conversation]) -> list[Conversation]:
+    """Conversations with a term that is only in what retrieval does not search."""
+    wanted = terms - {w for doc in _docs(conversations, _searched) for w in doc}
+    rest = _docs(conversations, _rest)
+    return [c for c, d in zip(conversations, rest, strict=True) if any(w in d for w in wanted)]
 
 
 def _searched(message: Message) -> list[str]:
@@ -275,9 +291,10 @@ def _headers(message: Message) -> tuple[str, ...]:
     return message.subject, message.from_header, message.to_header, message.cc_header
 
 
-def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[str]:
-    """What matched the question but was not shown to the model."""
-    rest = [c.letter for c in matching[len(found) :]]
+def _left_out(due: list[Conversation], found: list[Conversation]) -> list[str]:
+    """What of the conversations due was not shown to the model."""
+    rest = [c.letter for c in due if c not in found]
+    found = [c for c in found if c in due]
     older = [c.letter for c in found if len(c.messages) > MAX_MESSAGES]
     long = [
         c.letter
@@ -295,10 +312,10 @@ def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[s
         ("the end of long headers in", list(dict.fromkeys(headers))),
         ("the end of long quoted history in", list(dict.fromkeys(history))),
     )
-    return [f"{what}: {_listed(letters)}" for what, letters in named if letters]
+    return [f"{what}: {listed(letters)}" for what, letters in named if letters]
 
 
-def _listed(letters: Sequence[str]) -> str:
+def listed(letters: Sequence[str]) -> str:
     over = len(letters) - LISTED
     return ", ".join(letters[:LISTED]) + (f", and {over} more" if over > 0 else "")
 

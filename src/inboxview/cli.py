@@ -19,7 +19,7 @@ from rich.text import Text
 
 from inboxview import __version__
 from inboxview.app import build_snapshot, triage
-from inboxview.ask import answer
+from inboxview.ask import NoSearchableWords, answer, listed
 from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
 from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev, play
 from inboxview.draft import UnclearRecipient, draft, outside, write_new
@@ -265,7 +265,7 @@ def _ask(
     found = answer(question, conversations, backend.raw, own=own, unread=_unread(shown))
     if found.refused:
         missing = [f"  not examined: {safe(each)}" for each in found.unexamined]
-        look = f"; look at {', '.join(found.look_at)}" if found.look_at else ""
+        look = f"; look at {listed(found.look_at)}" if found.look_at else ""
         return "\n".join([found.reason + look, *missing]), 0 if found.settled else 3
     lines = []
     for claim in found.claims:
@@ -388,7 +388,10 @@ def _run(
             letter = entry.conversation.letter
         if command == "ask":
             assert judge is not None
-            text, code = _ask(words[1], snapshot, judge, own)
+            try:
+                text, code = _ask(words[1], snapshot, judge, own)
+            except NoSearchableWords as error:
+                return _error(str(error), 2)  # nothing was searched
             print(text, file=given.out)
             return code
         if command == "draft":

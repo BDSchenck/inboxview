@@ -408,7 +408,7 @@ def masts(count: int) -> list[Conversation]:
         "What is the colour of the mast?",
         "How did they do it, and who was the mast for?",
         "Why wasn't the mast there?",
-        "What’s Maren’s harbour plan for the mast?",
+        "Why wasn’t the mast there, Maren, in the harbour?",
     ],
 )
 def test_a_real_negative_is_reachable_and_takes_one_call(question: str) -> None:
@@ -416,7 +416,7 @@ def test_a_real_negative_is_reachable_and_takes_one_call(question: str) -> None:
     result = answer(question, harbour(), model)
     assert (result.reason, result.unexamined, result.look_at) == (REFUSAL, (), ())
     ((_, _, prompt),) = model.calls
-    (shown,) = json.loads(prompt)["conversations"]
+    shown = json.loads(prompt)["conversations"][0]
     assert "mast" in shown["messages"][0]["wrote"]
 
 
@@ -430,7 +430,7 @@ def test_a_relevant_seventh_conversation_still_leaves_it_open() -> None:
 
 def test_what_is_left_out_is_what_retrieval_would_have_shown_next() -> None:
     boxes = [*masts(8), *harbour()]
-    question = "Maren, what is the colour of the mast in the harbour?"
+    question = "Maren, what of the mast in the harbour?"
     shown = {c.letter for c in retrieve(question, boxes)}
     (left,) = answer(question, boxes, Model()).unexamined
     rest = set(left.partition(": ")[2].split(", "))
@@ -443,51 +443,144 @@ def test_a_synonym_is_not_found_and_the_model_is_not_asked() -> None:
     assert model.calls == []
 
 
-@pytest.mark.parametrize(("boxes", "matches"), [(7, TOP), (8, 0)])
-def test_a_word_in_most_conversations_counts_only_when_there_are_few(
-    boxes: int, matches: int
-) -> None:
-    many = [conv(msg(f"c{i}", "ledger")) for i in range(boxes)]
-    assert len(retrieve("ledger zebras", many)) == matches
+def letter(name: str, body: str) -> Conversation:
+    return replace(conv(msg(name, body)), letter=name)
 
 
-@pytest.mark.parametrize(("having", "matches"), [(4, 4), (5, 0)])
-def test_half_of_the_conversations_is_not_yet_most(having: int, matches: int) -> None:
-    many = [conv(msg(f"c{i}", "ledger")) for i in range(having)]
-    assert len(retrieve("ledger zebras", [*many, *others(8 - having)])) == matches
+def papers(count: int) -> list[Conversation]:
+    """A paper company's mail, in which nearly every conversation is about paper."""
+    return [letter(f"p{i}", "About the paper.") for i in range(count)]
+
+
+@pytest.mark.parametrize(("having", "kind"), [(7, UNKNOWN), (8, UNKNOWN), (9, REFUSAL)])
+def test_a_word_is_frequent_in_more_than_half_of_the_conversations(having: int, kind: str) -> None:
+    boxes = [*papers(having), *others(15 - having), letter("mast", "The mast.")]
+    assert len(boxes) == 16
+    assert answer("paper mast", boxes, Model()).reason == kind
+
+
+@pytest.mark.parametrize(("having", "kind"), [(6, UNKNOWN), (7, REFUSAL)])
+def test_with_fewer_than_eight_conversations_no_word_is_frequent(having: int, kind: str) -> None:
+    boxes = [*papers(having), letter("mast", "The mast.")]
+    assert answer("paper mast", boxes, Model()).reason == kind
 
 
 def test_a_frequent_word_still_ranks_what_another_word_matched() -> None:
     boxes = [conv(msg(f"c{i}", "ledger")) for i in range(9)]
     both = conv(msg("both", "ledger mast"))
-    assert ids("ledger mast", conv(msg("one", "quay mast")), *boxes, both) == ["both", "one"]
+    found = ids("ledger mast", conv(msg("one", "quay mast")), *boxes, both)
+    assert found == ["both", "one", "c0", "c1", "c2", "c3"]
+
+
+def test_a_conversation_is_not_examined_first_for_its_frequent_words() -> None:
+    words = "paper order roll tray ink van crate label"
+    loud = [conv(msg(f"c{i}", words)) for i in range(9)]
+    long = conv(msg("long", "mast " + "quay " * 3000))
+    assert ids(f"{words} mast", *loud, long)[0] == "long"
+
+
+@pytest.mark.parametrize("question", ["Which paper?", "Which paper do we keep in zebras?"])
+def test_the_paper_company_is_never_told_its_answer_is_absent(question: str) -> None:
+    # The answer is in a conversation with nothing but the frequent word, which is not shown.
+    boxes = [*papers(20), letter("answer", "We stock the cream paper."), *others(4)]
+    model = Model()
+    result = answer(question, boxes, model)
+    assert (result.reason, result.settled, result.look_at) == (UNKNOWN, False, ())
+    assert result.unexamined == (
+        "other matching conversations: p6, p7, p8, p9, p10, p11, p12, p13, and 7 more",
+    )
+    ((_, _, prompt),) = model.calls
+    assert len(json.loads(prompt)["conversations"]) == TOP and "cream" not in prompt
+
+
+def test_the_paper_companys_answer_is_found_when_there_is_room_to_show_it() -> None:
+    quote = "We stock the cream paper."
+    boxes = [*papers(4), letter("answer", quote), *others(3), letter("mast", "The mast.")]
+    (found,) = answer("Which paper for the mast?", boxes, Model(claim(quote, "m6"))).claims
+    assert found.message.id == "answer"
+
+
+def test_frequent_words_alone_give_a_negative_if_all_their_conversations_were_shown() -> None:
+    model = Model()
+    assert answer("Which paper?", [*papers(6), *others(5)], model).reason == REFUSAL
+    assert len(model.calls) == 1
+
+
+def test_a_rarer_word_that_matches_lets_the_frequent_one_go_unexamined() -> None:
+    result = answer("Which paper is it, the mast?", [*papers(20), *masts(1)], Model())
+    assert (result.reason, result.unexamined) == (REFUSAL, ())
+
+
+@pytest.mark.parametrize("missing", ["zebras", "colour zebras"])
+def test_one_rarer_word_that_matches_nothing_keeps_it_open(missing: str) -> None:
+    result = answer(f"paper mast {missing}", [*papers(20), *masts(1)], Model())
+    assert result.reason == UNKNOWN and "p5, p6, p7" in result.unexamined[0]
+
+
+def test_a_rarer_word_only_in_what_was_not_shown_whole_keeps_it_open() -> None:
+    thread = [msg(f"n{i}", "The mast.") for i in range(MAX_MESSAGES + 1)]
+    boxes = [*papers(20), replace(conv(*thread), letter="long")]
+    result = answer("paper mast", boxes, Model())
+    assert result.reason == UNKNOWN
+    others_left, older = result.unexamined
+    assert others_left.startswith("other matching conversations: p5, p6")
+    assert older == "older messages in: long"
+
+
+def test_an_unexamined_match_of_a_rarer_word_is_named_without_the_frequent_ones() -> None:
+    result = answer("paper mast", [*papers(20), *masts(TOP + 1)], Model())
+    left = ("other matching conversations: m6",)
+    assert (result.reason, result.unexamined) == (UNKNOWN, left)
+
+
+@pytest.mark.parametrize(("extra", "kind"), [("", REFUSAL), (" zebras", UNKNOWN)])
+def test_a_frequent_conversation_cut_short_counts_like_one_left_out(extra: str, kind: str) -> None:
+    cut = letter("cut", "paper " * MAX_WROTE)
+    boxes = [cut, *papers(4), *others(3), letter("mast", "The mast.")]
+    assert answer(f"paper mast{extra}", boxes, Model()).reason == kind
+
+
+def test_an_ordinary_mailbox_gives_a_real_negative() -> None:
+    boxes = [letter(f"w{i}", "The office is open.") for i in range(3)]
+    boxes += [letter("pw", "Your password was changed."), *others(21)]
+    model = Model()
+    result = answer("What is the office password?", boxes, model)
+    assert (result.reason, result.unexamined, result.look_at) == (REFUSAL, (), ())
+    ((_, _, prompt),) = model.calls
+    shown = [c["messages"][0]["wrote"] for c in json.loads(prompt)["conversations"]]
+    assert len(boxes) == 25 and len(shown) == 4 and "password" in shown[0]
+
+
+def test_no_match_for_any_word_is_a_real_negative_without_a_call() -> None:
+    model = Model()
+    assert answer("zebras colour", papers(20), model).reason == REFUSAL
+    assert model.calls == []
 
 
 @pytest.mark.parametrize("header", ["to_header", "cc_header"])
-def test_a_name_in_every_address_line_hides_nothing(header: str) -> None:
+@pytest.mark.parametrize("question", ["Who is Maren?", "Did Maren see the zebras?"])
+def test_a_name_in_every_address_line_is_not_called_absent(header: str, question: str) -> None:
     named: dict[str, Any] = {header: "Maren <maren@quay.example>"}
-    boxes = [conv(replace(msg(f"c{i}", "Hello."), **named)) for i in range(9)]
-    assert answer("Did Maren sell the mast?", boxes, Model()).reason == REFUSAL
+    boxes = [conv(replace(msg(f"c{i}", "Hi."), **named)) for i in range(9)]
+    result = answer(question, boxes, Model())
+    assert (result.reason, len(result.look_at)) == (UNCHECKED, 9)
+    mast = letter("mast", "The mast.")
+    assert answer("Did Maren see the mast?", [*boxes, mast], Model()).reason == UNCHECKED
+    assert answer("Did Maren do the mast?", [*boxes, mast], Model()).reason == REFUSAL
 
 
 @pytest.mark.parametrize(
     "question",
-    ["", "?!", "What is it?", "Who was that for?", "Why didn't they?", "Maren, harbour?"],
+    ["", "?!", "What is it?", "Who was that for?", "Why didn't they?"],
 )
 def test_a_question_without_searchable_words_is_not_answered(
     question: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     model = Model()
-    with pytest.raises(NoSearchableWords) as stop:
+    with pytest.raises(ValueError, match="the question has no searchable words") as stop:
         answer(question, harbour(), model)
-    assert (stop.value.code, model.calls) == (2, [])
-    assert "the question has no searchable words" in capsys.readouterr().err
-
-
-def test_a_name_only_in_every_address_line_is_not_a_searchable_word() -> None:
-    to = [replace(msg(f"c{i}", "Hi."), to_header="Maren <m@quay.example>") for i in range(8)]
-    with pytest.raises(NoSearchableWords):
-        answer("Who is Maren?", [conv(m) for m in to], Model())
+    assert type(stop.value) is NoSearchableWords and model.calls == []
+    assert capsys.readouterr() == ("", "")  # the command line does the printing
 
 
 def test_the_end_of_a_possessive_is_not_a_word() -> None:
@@ -529,6 +622,10 @@ def test_the_readme_lists_the_outcomes_and_the_words_that_are_not_searched() -> 
     assert "two refusals" not in readme
     assert REFUSAL in readme and UNKNOWN in readme and UNCHECKED in readme
     assert "exit code 0" in readme and "exit code 3" in readme and "exit code 2" in readme
+    assert (
+        "conversations that share only a frequent word with it may go unexamined when every rarer "
+        "word of the question is in a conversation that was examined"
+    ) in readme
     assert "a negative means that no message with those words answered it" in readme
     listed = readme.partition("Not searched for: ")[2].partition(".")[0]
     assert sorted(listed.split()) == sorted(FUNCTION_WORDS)
@@ -619,6 +716,15 @@ def test_what_could_not_be_checked_exits_3_and_names_the_letters(
     assert ask(given)[:2] == (3, said + unread)
 
 
+def test_the_letters_to_look_at_are_eight_at_the_most(ask: Any, box: Path) -> None:
+    for i in range(9):
+        raw = f"From: n{i}@reed.example\nTo: zebras@x.example\nSubject: S{i}\n\nHello {i}."
+        (box / f"m{i}.eml").write_bytes(raw.encode())
+    code, out, _ = ask(NOTHING, "zebras")
+    look = out.partition("look at ")[2].strip()
+    assert code == 3 and look.endswith(", and 1 more") and look.count(",") == 8
+
+
 def test_a_question_too_long_is_said_to_be(ask: Any) -> None:
     code, out, err = ask(NOTHING, "x" * 1001)
     assert (code, out) == (1, "") and "1001 characters and the most is 1000" in err
@@ -628,6 +734,7 @@ def test_a_question_without_searchable_words_exits_2_and_says_so(ask: Any) -> No
     code, out, err = ask(AssertionError("asked"), "What is it?")
     assert (code, out) == (2, "")
     assert err.startswith("inboxview: the question has no searchable words")
+    assert err.count("no searchable words") == 1
 
 
 HTML = b"From: a@b.example\nContent-Type: text/html\n\n<b>x</b>"

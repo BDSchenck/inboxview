@@ -54,8 +54,9 @@ NOTICE = (
     "Claude sees what this session reads: `inboxview explain` gives it the sender, subject and "
     "quoted evidence of one conversation, not its message bodies, and `inboxview list` the letter, "
     "who with the address, class, age, subject and suspicious mark of all of them. `inboxview ask` "
-    "gives it claims with the quotes behind them, or says that the answer is not in the mailbox or "
-    "that the mailbox was not fully covered."
+    "gives it claims with the quotes behind them, or says `not in this mailbox`, `an answer may be "
+    "there, but it could not be checked`, with letters, or `could not be established from the "
+    "messages examined`, with what was not examined."
 )
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')

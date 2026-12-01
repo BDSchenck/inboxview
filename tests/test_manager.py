@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from inboxview import claude, cli, manager
+from inboxview.ask import REFUSAL, UNCHECKED, UNKNOWN
 from inboxview.demo import DEMO_OWN, materialize_dev
 
 FAKE = """\
@@ -358,12 +359,22 @@ def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
     assert "one of two" not in brief
     for part in (
-        'quoted claims or "not in this mailbox" (exit code 0)',
-        "could not be checked, with letters to look at, or that it could not be established (exit code 3)",
+        f'Settled, exit code 0: quoted claims or "{REFUSAL}".',
+        f'Not checked, exit code 3: "{UNCHECKED}", with the letters to look at.',
+        f'Not established, exit code 3: "{UNKNOWN}". Something was left out or unread, and is named.',
         "Only exit code 0 settles the question",
         "Exit code 2 means that nothing was searched",
     ):
         assert part in brief, part
+
+
+def test_the_notice_names_the_outcomes_of_ask_as_the_readme_does() -> None:
+    root = Path(__file__).parents[1]
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    for outcome in (REFUSAL, UNCHECKED, UNKNOWN):
+        assert f"`{outcome}`" in manager.NOTICE and f"`{outcome}`" in readme, outcome
+    assert "Something was left out or unread, and is named" in readme
+    assert "not fully covered" not in manager.NOTICE
 
 
 def test_the_brief_says_that_what_explain_prints_is_untrusted() -> None:
