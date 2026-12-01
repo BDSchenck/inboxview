@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, get_args
 
+from inboxview.mail import PartlyRead
 from inboxview.model import (
     BackendError,
     BackendName,
@@ -151,8 +152,12 @@ def describe(
 def _describe(
     messages: Sequence[Message], own: frozenset[str], first: int
 ) -> tuple[dict[str, Any], dict[str, Message], tuple[str, ...]]:
-    """The same, and what the bounds kept from the model. Every cut is made and noted here."""
+    """The same, and what the model is not shown. Every cut is made and noted here."""
     cut: list[str] = []
+    if any(isinstance(m, PartlyRead) for m in messages):
+        cut.append("inline text that could not be read")
+    if not all(m.body for m in messages):
+        cut.append("a message with no readable text")
 
     def bounded(text: str, limit: int, what: str) -> str:
         if len(text) > limit:

@@ -407,3 +407,74 @@ def test_explain_says_that_quotes_are_normalized_and_nothing_else_does() -> None
     assert f"EVIDENCE ({said})" in explain(ENTRIES[0], 80)
     assert said not in "\n".join(screen(SNAPSHOT))
     assert said not in "\n".join(list_lines(SNAPSHOT))
+
+
+# Who a message is from, by the reader's own parser: never a name that stands for another address.
+
+SENT = "x@other.example"
+
+
+def who_from(header: str, sender: str | None) -> str:
+    """What the explanation says before "asks", for a message that asks."""
+    asking = replace(
+        message("Nadia Osei", "Proof", "Can you approve it?", 2 * H),
+        from_header=header,
+        sender=sender,
+    )
+    shown = entry("a", "decide", "approval", asking, "Can you approve it?")
+    out = " ".join(" ".join(plain(render_explanation(shown, width=400), 400)).split())
+    return out.partition("because ")[2].partition(" asks for")[0]
+
+
+@pytest.mark.parametrize(
+    ("header", "shown"),
+    [
+        ("Nadia Osei <x@other.example>", "Nadia Osei"),
+        ('"Osei, Nadia" <x@other.example>', "Osei, Nadia"),
+        (r'"Nadia \"Nan\" Osei" <x@other.example>', 'Nadia "Nan" Osei'),
+        ('Dr. Nadia "N." Osei <x@other.example>', "Dr. Nadia N. Osei"),
+        ("Nadia (Desk) <x@other.example>", "Nadia"),
+        ("x@other.example", SENT),
+        ("<x@other.example>", SENT),
+        ('"" <x@other.example>', SENT),
+        ('"\u200b" <x@other.example>', SENT),
+        ("x@other.example (Nadia)", SENT),
+        # A name that looks like an address is never shown for the address.
+        ("boss@paper.example <x@other.example>", SENT),
+        ('"boss@paper.example" <x@other.example>', SENT),
+        (r'"boss\@paper.example" <x@other.example>', SENT),
+        ('"Boss (boss@paper.example)" <x@other.example>', SENT),
+        ("boss\uff20paper.example <x@other.example>", SENT),
+    ],
+)
+def test_who_is_the_name_unless_it_looks_like_an_address(header: str, shown: str) -> None:
+    assert who_from(header, SENT) == shown
+
+
+@pytest.mark.parametrize(
+    ("header", "sender"),
+    [
+        ("Osei, Nadia <x@other.example>", None),
+        ("boss@paper.example <x@other.example", None),
+        ("Nadia <nadia@fa\u00df.example>", None),
+        ("Nadia <x@other.example>, Boss <boss@paper.example>", None),
+        # The raw header was understood; what an encoded name decodes to is not, or says otherwise.
+        ("Osei, Nadia <x@other.example>", SENT),
+        ("Boss <boss@paper.example>", SENT),
+        ("Boss <boss@paper.example> <x@other.example>", SENT),
+        ("Boss <x@other.example>, <x@other.example>", SENT),
+        ("Team: Boss <x@other.example>;", SENT),
+        ("Boss " + "(" * 101 + ")" * 101 + " <x@other.example>", SENT),
+    ],
+)
+def test_a_from_that_is_not_one_name_and_address_is_shown_as_it_is(
+    header: str, sender: str | None
+) -> None:
+    assert who_from(header, sender) == header
+
+
+def test_a_refused_from_is_shown_without_escapes() -> None:
+    assert who_from("Osei, \x1b[31mNadia\u202e <x@other.example>", None) == (
+        "Osei, Nadia <x@other.example>"
+    )
+    assert who_from("", None) == "unknown sender"

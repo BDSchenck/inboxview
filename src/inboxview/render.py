@@ -11,11 +11,11 @@ import re
 import unicodedata
 import zlib
 from datetime import datetime, timezone
-from email.utils import parseaddr
 
 from rich.console import Group, RenderableType
 from rich.text import Text
 
+from inboxview.mail import sender_name
 from inboxview.model import WAITING, Decision, Entry, Evidence, Message, Snapshot
 
 WIDE = 100
@@ -115,8 +115,13 @@ def _subject_of(entry: Entry) -> Message:
 
 
 def _who(message: Message) -> str:
-    name, address = parseaddr(message.from_header)
-    return safe(name) or safe(address) or safe(message.from_header) or "unknown sender"
+    name = sender_name(message.from_header, message.sender)
+    if name is None or message.sender is None:
+        return safe(message.from_header) or "unknown sender"
+    # A name that looks like an address would pass for the one it is from.
+    shown = safe(name)
+    plain = shown and "@" not in unicodedata.normalize("NFKC", shown)
+    return shown if plain else safe(message.sender)
 
 
 def _color(message: Message) -> str:

@@ -437,6 +437,22 @@ def test_out_is_checked_before_the_model_is_asked(run: Any, box: Path, tmp_path:
     assert fake.calls == 0
 
 
+@pytest.mark.parametrize(
+    "sender",
+    ["Orr, Nadia <nadia@reed.example>", "=?utf-8?q?Nadia_=3Cnadia=40reed=2Eexample=3E?="],
+)
+def test_an_ill_formed_from_is_not_suspicious_and_is_still_refused(
+    run: Any, box: Path, sender: str
+) -> None:
+    text = (box / "proof.eml").read_bytes().decode()
+    (box / "proof.eml").write_bytes(text.replace("Nadia <nadia@reed.example>", sender).encode())
+    (entry,) = json.loads(run(None, "triage", "--json")[1])["entries"]
+    assert not entry["decision"]["suspicious"]
+    fake = Fake({"body": "Yes."})
+    code, out, err = run(fake, "draft", "a")
+    assert (code, out, fake.calls) == (1, "", 0) and "no clear address" in err
+
+
 def test_a_suspicious_conversation_is_refused_even_when_shown(run: Any, box: Path) -> None:
     mail(box, "odd", "boss@papre.example")
     shown = run(None, "triage", "--json")[1]
