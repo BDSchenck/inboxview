@@ -440,12 +440,15 @@ def test_a_function_word_that_is_a_name_counts(question: str, found: list[str]) 
     assert ids(question, *boxes) == found
 
 
-def test_the_readme_lists_the_outcomes_and_claims_no_absence() -> None:
-    text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
-    readme = " ".join(text.split())
-    assert UNCHECKED in readme and NO_PROOF in readme
-    assert NONE_FOUND.format(read="N", of="M") in readme
-    assert "exit code 0" in readme and "exit code 3" in readme and "exit code 2" in readme
+def test_the_usage_page_lists_the_outcomes_and_claims_no_absence() -> None:
+    root = Path(__file__).parents[1]
+    usage, readme = (
+        " ".join((root / name).read_text(encoding="utf-8").split())
+        for name in ("docs/USAGE.md", "README.md")
+    )
+    assert UNCHECKED in usage and NO_PROOF in usage
+    assert NONE_FOUND.format(read="N", of="M") in usage
+    assert "exit code 0" in usage and "exit code 3" in usage and "exit code 2" in usage
     for gone in (
         "not in this mailbox",
         "share a word",
@@ -453,7 +456,7 @@ def test_the_readme_lists_the_outcomes_and_claims_no_absence() -> None:
         "Settled",
         "more than half",
     ):
-        assert gone not in readme, gone
+        assert gone not in usage and gone not in readme, gone
 
 
 def test_the_function_words_are_spelt_as_words_are_compared() -> None:

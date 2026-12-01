@@ -1,0 +1,235 @@
+"""The documents: what they link to, and what they must keep saying."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from inboxview.evaluate import evaluate_dev
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCUMENTS = ("README.md", "docs/USAGE.md", "SECURITY.md")
+
+
+def read(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def flat(name: str) -> str:
+    return " ".join(read(name).split())
+
+
+def section(name: str, heading: str) -> str:
+    after = read(name).partition(f"\n## {heading}\n")[2]
+    assert after, heading
+    return " ".join(re.split(r"^## ", after, flags=re.M)[0].split())
+
+
+def anchors(text: str) -> set[str]:
+    """The fragment GitHub gives each heading."""
+    outside = re.sub(r"```.*?```", "", text, flags=re.S)
+    headings = re.findall(r"^#+ (.+)$", outside, re.M)
+    return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in headings}
+
+
+def targets(text: str) -> list[str]:
+    """Every link and image, in Markdown, as a reference and as HTML."""
+    outside = re.sub(r"```.*?```", "", text, flags=re.S)
+    found = re.findall(r"\]\(\s*<?([^)\s>]+)", outside)
+    found += re.findall(r"^\[[^\]]+\]:\s*<?(\S+?)>?\s*$", outside, re.M)
+    return found + re.findall(r"""(?:src|href)=["']([^"']+)["']""", outside)
+
+
+def broken(name: str) -> list[str]:
+    file = ROOT / name
+    bad = []
+    for target in targets(read(name)):
+        if re.match(r"[a-z]+:", target):
+            continue
+        path, _, fragment = target.partition("#")
+        there = (file.parent / path).resolve() if path else file
+        inside = there.is_relative_to(ROOT) and there.is_file()
+        if not inside or (fragment and fragment not in anchors(there.read_text(encoding="utf-8"))):
+            bad.append(target)
+    return bad
+
+
+@pytest.mark.parametrize("name", DOCUMENTS)
+def test_every_relative_link_and_image_works_from_its_own_file(name: str) -> None:
+    assert broken(name) == []
+
+
+def test_the_documents_lead_to_each_other() -> None:
+    readme = targets(read("README.md"))
+    for target in ("docs/demo.svg", "docs/screenshot.svg", "docs/USAGE.md", "SECURITY.md"):
+        assert target in readme, target
+    assert "../README.md" in targets(read("docs/USAGE.md"))
+
+
+def test_the_readme_is_in_this_order() -> None:
+    text = read("README.md")
+    places = [
+        "# inboxview\n",
+        "actions/workflows/ci.yml/badge.svg",
+        "Python 3.10+",
+        "mypy strict",
+        "License: MIT",
+        "\n**",
+        "Runs on Windows and Linux. Alpha; macOS is untested.",
+        '<img src="docs/demo.svg" width="100%" alt="',
+        "<sub>",
+        "\n## Results\n",
+        "\n## Try it\n",
+        "\n## What it shows\n",
+        "\n## inboxmanager\n",
+        "\n## Privacy\n",
+        "\n## Limits\n",
+    ]
+    found = [text.find(each) for each in places]
+    assert -1 not in found and found == sorted(found), found
+
+
+def test_the_caption_says_what_is_simulated() -> None:
+    caption = re.search(r"<sub>(.*?)</sub>", flat("README.md"))
+    assert caption is not None
+    for part in ("simulated and scripted", "mail is synthetic", "inboxview output is real"):
+        assert part in caption[1], part
+    alt = re.search(r'<img src="docs/demo.svg"[^>]*alt="([^"]+)"', read("README.md"))
+    assert alt is not None and len(alt[1].split()) >= 15
+
+
+def test_the_results_for_the_rules_are_what_eval_prints() -> None:
+    results, report = section("README.md", "Results"), evaluate_dev()
+    rules = re.search(r"^class accuracy\s+[\d.]+ \((\d+/\d+)\)", report, re.M)
+    always = re.search(r"^always “reply”\s+[\d.]+ \((\d+/\d+)\)", report, re.M)
+    suspicious = re.search(r"suspicious  (\d+) labelled  missed (\d+)", report)
+    assert rules and always and suspicious
+    assert f'| Always "reply" | {always[1]} |' in results
+    assert f"| Rules | {rules[1]} |" in results
+    assert suspicious[1] == suspicious[2] == "3"
+    assert "All 3 suspicious cases were missed by both" in results
+    for part in (
+        "25 synthetic development conversations",
+        "one run each",
+        "written by one model and checked by another",
+        "looked at since, so it is not held out",
+        "A held-out set exists. It has not been run",
+    ):
+        assert part in results, part
+
+
+def test_the_limits_are_stated_plainly() -> None:
+    limits = section("README.md", "Limits")
+    for part in (
+        "Alpha.",
+        'Three model-run reviews each ended in "hold".',
+        "The fixes after the last review were not re-reviewed.",
+        "The held-out set was not run.",
+        "macOS is untested.",
+        "The manager session was not tried by hand.",
+        "A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.",
+        "`draft` will address it like any other sender.",
+        "A strict parser refuses some sloppy but harmless From headers",
+        "`ask` is a word search and can miss",
+        "The labels are models'",
+        "an earlier private tool by the same author",
+        "Most of it was written by Claude",
+        "A quote proves that words are in a message, not what they mean.",
+    ):
+        assert part in limits, part
+    assert "Riley" not in read("README.md") + read("docs/USAGE.md")
+
+
+def test_the_privacy_paragraph_says_which_commands_send_mail_to_claude() -> None:
+    privacy = section("README.md", "Privacy")
+    for part in (
+        "`triage --backend claude`",
+        "`ask`",
+        "`draft` without `--body`",
+        "`manager`",
+        "under your own account",
+        "never sends mail",
+    ):
+        assert part in privacy, part
+
+
+def test_the_manager_section_tells_its_exceptions() -> None:
+    manager = section("README.md", "inboxmanager")
+    for part in (
+        "asks you before any other inboxview command",
+        "`inboxview list` and `inboxview explain LETTER`",
+        "read-only shell commands",
+        "experimental",
+        "not yet been tested by hand in an interactive session",
+    ):
+        assert part in manager, part
+
+
+def test_usage_lists_the_exit_codes() -> None:
+    codes = section("docs/USAGE.md", "Exit codes")
+    assert re.findall(r"\| `(\d)` \|", codes) == ["0", "1", "2", "3"]
+
+
+def test_security_claims_only_what_the_code_does() -> None:
+    security = flat("SECURITY.md")
+    for part in (
+        "untrusted mail",
+        "There is no sandbox.",
+        'choose "Report a vulnerability"',
+        "Only the latest version is supported",
+        "with no tools",
+    ):
+        assert part in security, part
+
+
+def test_no_document_claims_an_audit() -> None:
+    word = "aud" + "ited"
+    paths = {*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("src/inboxview/*.md")}
+    assert len(paths) >= len(DOCUMENTS)
+    for path in paths:
+        assert word not in path.read_text(encoding="utf-8").lower(), path.name
+
+
+def test_the_sdist_takes_named_paths_only() -> None:
+    text = read("pyproject.toml")
+    sdist = text.partition("[tool.hatch.build.targets.sdist]")[2].partition("\n[")[0]
+    listed = re.search(r"^include = \[(.*?)\]", sdist, re.S | re.M)
+    assert listed is not None
+    assert set(re.findall(r'"([^"]+)"', listed[1])) == {
+        "/src",
+        "/tests",
+        "/docs/*.md",
+        "/docs/*.svg",
+        "/scripts/record_demo.py",
+        "/SECURITY.md",
+        "/.github/workflows/ci.yml",
+    }
+
+
+def test_the_package_names_its_links_and_classifiers() -> None:
+    text = read("pyproject.toml")
+    for part in (
+        'Homepage = "https://github.com/BDSchenck/inboxview"',
+        'Issues = "https://github.com/BDSchenck/inboxview/issues"',
+        "keywords = [",
+        '"Development Status :: 3 - Alpha"',
+        '"Environment :: Console"',
+        '"Operating System :: Microsoft :: Windows"',
+        '"Operating System :: POSIX :: Linux"',
+        '"Topic :: Communications :: Email"',
+        '"Typing :: Typed"',
+        *(f'"Programming Language :: Python :: 3.{minor}"' for minor in (10, 11, 12, 13)),
+    ):
+        assert part in text, part
+    assert "MacOS" not in text
+
+
+def test_ci_runs_where_the_package_is_said_to_run() -> None:
+    ci = read(".github/workflows/ci.yml")
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python: ["3.10", "3.13"]' in ci
+    assert "macos" not in ci
+    assert "actions/checkout@v7" in ci and "actions/setup-python@v7" in ci
+    assert "- run: python scripts/record_demo.py --check" in ci
