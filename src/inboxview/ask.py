@@ -28,11 +28,13 @@ from inboxview.claude import (
 )
 from inboxview.model import BackendError, Conversation, Message, normalize_text
 
-TOP = 6
+# The most mail in a prompt: 8 conversations of 12 messages, each 4,000 characters of its own, 800
+# quoted and 4 headers of 200, which is 537,600. JSON spells a character in at most 12 bytes.
+TOP = 8
 LISTED = 8  # letters in one line of what was not examined
 MAX_CLAIMS, MAX_CLAIM, MAX_QUESTION = 8, 400, 1_000
 REFUSAL = "not in this mailbox"
-UNKNOWN = "could not be established from the messages examined"
+UNKNOWN = "not found in the {read} conversations read, of {of} that share a word with the question"
 UNCHECKED = "an answer may be there, but it could not be checked"
 
 FEW = 8  # with fewer conversations than this, being in most of them says nothing about a word
@@ -147,19 +149,12 @@ def _docs(
     return [Counter(w for m in c.messages for w in words(m)) for c in conversations]
 
 
-@dataclass(frozen=True, slots=True)
-class _Match:
-    conversation: Conversation
-    words: frozenset[str]  # the words of the question that are in it
-
-
 def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
     """The best few of the conversations that share the question's words."""
-    found = _matching(_terms(question), conversations)[:TOP]
-    return [match.conversation for match in found]
+    return _matching(_terms(question), conversations)[:TOP]
 
 
-def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[_Match]:
+def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
     """Every conversation with a term in it, best first, by BM25 over all the terms.
 
     Those with none but frequent terms come after all the others.
@@ -170,7 +165,7 @@ def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> li
     known = {term: sum(term in doc for doc in docs) for term in terms}
     ranked = []
     for index, doc in enumerate(docs):
-        words = frozenset(t for t in terms if t in doc)
+        words = {t for t in terms if t in doc}
         if not words:
             continue
         value = 0.0
@@ -178,9 +173,8 @@ def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> li
             rarity = math.log(1 + (len(docs) - known[term] + 0.5) / (known[term] + 0.5))
             length = 1.2 * (0.25 + 0.75 * doc.total() / average)
             value += rarity * doc[term] * 2.2 / (doc[term] + length)
-        ranked.append((words <= frequent, -value, index, words))
-    ranked.sort(key=lambda each: each[:3])
-    return [_Match(conversations[index], words) for _, _, index, words in ranked]
+        ranked.append((words <= frequent, -value, index))
+    return [conversations[index] for _, _, index in sorted(ranked)]
 
 
 def answer(
@@ -203,16 +197,11 @@ def answer(
             "the question has no searchable words; add some that say what it is about"
         )
     matching = _matching(terms, conversations)
-    found = [match.conversation for match in matching[:TOP]]
-    frequent = _everywhere(terms, conversations)
-    due = matching
-    if _covered(frozenset(terms) - frequent, matching[:TOP]):
-        due = [match for match in matching if not match.words <= frequent]
-        hidden = _unsearched(frozenset(terms) - frequent, conversations)
-    else:
-        hidden = _unsearched(frozenset(terms), conversations)
+    found = matching[:TOP]
+    hidden = _unsearched(frozenset(terms), conversations)
+    unknown = UNKNOWN.format(read=len(found), of=len(matching))
     if not found:
-        return _refusal(unread, hidden)
+        return _refusal(unknown, unread, hidden)
     ids: dict[str, Message] = {}
     described = []
     for conversation in found:
@@ -228,38 +217,20 @@ def answer(
     claims = tuple(claim for claim in checked if claim is not None)
     if claims:
         return Answer(claims, False, "")
-    unexamined = [*_left_out([match.conversation for match in due], found), *unread]
+    unexamined = [*_left_out(matching, found), *unread]
     # Only "no claims and nothing elsewhere" is the model finding nothing. A claim that failed its
     # check may still be true, and what stands outside the authored words cannot be quoted at all.
     if given or reply.get("elsewhere") is not False:
-        return _refusal(unexamined, [*found, *(c for c in hidden if c not in found)])
-    return _refusal(unexamined, hidden)
+        return _refusal(unknown, unexamined, [*found, *(c for c in hidden if c not in found)])
+    return _refusal(unknown, unexamined, hidden)
 
 
-def _refusal(unexamined: Sequence[str], look_at: Sequence[Conversation] = ()) -> Answer:
-    """A fact is called absent only when everything readable was searched and nothing was found."""
+def _refusal(unknown: str, unexamined: Sequence[str], look_at: Sequence[Conversation]) -> Answer:
+    """A fact is called absent only when the model saw every match whole and all mail was read."""
     if look_at:
         letters = tuple(c.letter for c in look_at)
         return Answer((), True, UNCHECKED, tuple(unexamined), letters)
-    return Answer((), True, UNKNOWN if unexamined else REFUSAL, tuple(unexamined))
-
-
-def _covered(rarer: frozenset[str], shown: Sequence[_Match]) -> bool:
-    """Whether there are rarer words and each is in a conversation that the model saw in full.
-
-    Only then may conversations with none but frequent words go unexamined and cost no negative.
-    """
-    whole = [m for m in shown if not _left_out([m.conversation], [m.conversation])]
-    return bool(rarer) and all(any(word in m.words for m in whole) for word in rarer)
-
-
-def _everywhere(terms: Sequence[str], conversations: Sequence[Conversation]) -> frozenset[str]:
-    """The frequent terms, and those that are frequent in what retrieval does not search."""
-    docs = _docs(conversations, _searched)
-    searched = {w for doc in docs for w in doc}
-    elsewhere = [t for t in terms if t not in searched]
-    rest = _docs(conversations, _rest)
-    return frozenset(_frequent(terms, docs) | _frequent(elsewhere, rest))
+    return Answer((), True, unknown if unexamined else REFUSAL, tuple(unexamined))
 
 
 def _unsearched(terms: frozenset[str], conversations: Sequence[Conversation]) -> list[Conversation]:
@@ -291,10 +262,9 @@ def _headers(message: Message) -> tuple[str, ...]:
     return message.subject, message.from_header, message.to_header, message.cc_header
 
 
-def _left_out(due: list[Conversation], found: list[Conversation]) -> list[str]:
-    """What of the conversations due was not shown to the model."""
-    rest = [c.letter for c in due if c not in found]
-    found = [c for c in found if c in due]
+def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[str]:
+    """What of the matching conversations was not shown to the model."""
+    rest = [c.letter for c in matching if c not in found]
     older = [c.letter for c in found if len(c.messages) > MAX_MESSAGES]
     long = [
         c.letter

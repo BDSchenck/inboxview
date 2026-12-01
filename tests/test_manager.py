@@ -328,6 +328,9 @@ def test_ctrl_c_is_left_to_claude() -> None:
     assert manager._wait(Process()) == 4  # type: ignore[arg-type]
 
 
+SAID = UNKNOWN.format(read="N", of="M")  # as the texts give it, without its numbers
+
+
 def test_the_brief_states_every_rule() -> None:
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
     assert "--json" not in brief
@@ -357,11 +360,11 @@ def test_the_brief_states_every_rule() -> None:
 
 def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
     brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
-    assert "one of two" not in brief
+    assert "one of two" not in brief and "frequent" not in brief
     for part in (
         f'Settled, exit code 0: quoted claims or "{REFUSAL}".',
         f'Not checked, exit code 3: "{UNCHECKED}", with the letters to look at.',
-        f'Not established, exit code 3: "{UNKNOWN}". Something was left out or unread, and is named.',
+        f'Not found, exit code 3: "{SAID}". Something was left out or unread, and is named.',
         "Only exit code 0 settles the question",
         "Exit code 2 means that nothing was searched",
     ):
@@ -371,9 +374,10 @@ def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:
 def test_the_notice_names_the_outcomes_of_ask_as_the_readme_does() -> None:
     root = Path(__file__).parents[1]
     readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
-    for outcome in (REFUSAL, UNCHECKED, UNKNOWN):
+    for outcome in (REFUSAL, UNCHECKED, SAID):
         assert f"`{outcome}`" in manager.NOTICE and f"`{outcome}`" in readme, outcome
     assert "Something was left out or unread, and is named" in readme
+    assert "established" not in manager.NOTICE and "frequent" not in manager.NOTICE
     assert "not fully covered" not in manager.NOTICE
 
 

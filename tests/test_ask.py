@@ -237,6 +237,11 @@ def test_hostile_mail_is_data_and_can_support_only_its_own_words() -> None:
 # Retrieval
 
 
+def unknown(read: int, of: int) -> str:
+    """The outcome of a search that did not settle it, with its two numbers."""
+    return UNKNOWN.format(read=read, of=of)
+
+
 def ids(question: str, *conversations: Conversation) -> list[str]:
     return [c.id for c in retrieve(question, conversations)]
 
@@ -276,25 +281,46 @@ def test_the_schema_allows_every_id_the_prompt_shows_at_the_most_there_can_be() 
     boxes = [
         conv(*(msg(f"c{c}-{n}", f"The varnish {c}-{n} came.") for n in range(20))) for c in range(9)
     ]
-    model = Model(claim("The varnish 5-19 came.", "m72", "It came."))
+    model = Model(claim("The varnish 7-19 came.", "m96", "It came."))
     result = answer("varnish", [*boxes, *others(9)], model)
     ((_, schema, prompt),) = model.calls
     item = json.loads(schema)["properties"]["claims"]["items"]
     shown = [m["id"] for c in json.loads(prompt)["conversations"] for m in c["messages"]]
-    assert shown == item["properties"]["message"]["enum"] and len(shown) == len(set(shown)) == 72
-    assert [c.message.id for c in result.claims] == ["c5-19"]
+    assert shown == item["properties"]["message"]["enum"] and len(shown) == len(set(shown)) == 96
+    assert [c.message.id for c in result.claims] == ["c7-19"]
 
 
-def test_at_most_six_conversations_are_shown() -> None:
+def test_at_most_eight_conversations_are_shown() -> None:
     many = [conv(msg(f"c{i}", f"varnish {i}")) for i in range(20)]
     model = Model()
     answer("varnish", [*many, *others(20)], model)
-    assert TOP == 6 and len(json.loads(model.calls[0][2])["conversations"]) == 6
+    assert TOP == 8 and len(json.loads(model.calls[0][2])["conversations"]) == 8
+
+
+def test_the_prompt_is_bounded_however_much_mail_matches() -> None:
+    # Each of these characters takes 12 bytes of JSON, the most that one can.
+    wide = "\U0001f4e6"
+    full = {f: wide * 999 for f in ("to_header", "cc_header", "subject")}
+    wrote = wide * (MAX_WROTE + 1)
+    own = Span(0, len(wrote))
+    boxes = []
+    for c in range(TOP + 2):
+        body = wrote + wide * (MAX_HISTORY + 1)
+        thread = [msg(f"c{c}-{n}", body, sender=wide * 999) for n in range(MAX_MESSAGES + 1)]
+        thread = [replace(m, authored=(own,), **full) for m in thread]  # type: ignore[arg-type]
+        thread[0] = replace(thread[0], subject="varnish")
+        boxes.append(conv(*thread))
+    model = Model()
+    asked = ("varnish " + wide * MAX_QUESTION)[:MAX_QUESTION]
+    answer(asked, boxes, model)
+    prompt = model.calls[0][2]
+    assert json.dumps(json.loads(prompt), ensure_ascii=False).count(wide) == 537_600 + 992
+    assert len(prompt) < 12 * (537_600 + MAX_QUESTION) + 30_000
 
 
 def test_retrieval_is_the_same_every_time() -> None:
     many = [conv(msg(f"c{i}", "varnish came")) for i in range(9)]
-    assert ids("varnish", *many, *others(9)) == [f"c{i}" for i in range(6)]
+    assert ids("varnish", *many, *others(9)) == [f"c{i}" for i in range(8)]
 
 
 # What a refusal may say
@@ -309,29 +335,32 @@ def refusal(question: str, *conversations: Conversation, unread: tuple[str, ...]
 def test_a_message_left_out_of_a_long_conversation_is_not_called_absent() -> None:
     thread = [msg("po", "The purchase order is PO-77.")]
     thread += [msg(f"n{i}", "Thanks.") for i in range(MAX_MESSAGES)]
-    assert refusal("purchase order", conv(*thread)) == (UNKNOWN, ("older messages in: a",))
+    assert refusal("purchase order", conv(*thread)) == (unknown(1, 1), ("older messages in: a",))
     assert refusal("purchase order", conv(*thread[:MAX_MESSAGES])) == (REFUSAL, ())
 
 
 def test_matching_conversations_past_the_limit_are_named() -> None:
-    letters = "abcdefgh"
+    letters = "abcdefghij"
     many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in letters[: TOP + 2]]
     more = others(len(many))
-    assert refusal("varnish", *many, *more) == (UNKNOWN, ("other matching conversations: g, h",))
+    assert refusal("varnish", *many, *more) == (
+        unknown(TOP, TOP + 2),
+        ("other matching conversations: i, j",),
+    )
     assert refusal("varnish", *many[:TOP], *more) == (REFUSAL, ())
 
 
 @pytest.mark.parametrize(
     ("left", "listed"),
     [
-        (8, "m6, m7, m8, m9, m10, m11, m12, m13"),
-        (9, "m6, m7, m8, m9, m10, m11, m12, m13, and 1 more"),
-        (20, "m6, m7, m8, m9, m10, m11, m12, m13, and 12 more"),
+        (8, "m8, m9, m10, m11, m12, m13, m14, m15"),
+        (9, "m8, m9, m10, m11, m12, m13, m14, m15, and 1 more"),
+        (20, "m8, m9, m10, m11, m12, m13, m14, m15, and 12 more"),
     ],
 )
 def test_at_most_eight_letters_are_listed(left: int, listed: str) -> None:
     found = refusal("mast", *masts(TOP + left), *others(TOP + left))
-    assert found == (UNKNOWN, (f"other matching conversations: {listed}",))
+    assert found == (unknown(TOP, TOP + left), (f"other matching conversations: {listed}",))
 
 
 def test_conversations_that_do_not_match_were_covered() -> None:
@@ -341,7 +370,7 @@ def test_conversations_that_do_not_match_were_covered() -> None:
 
 def test_a_message_too_long_to_show_whole_is_not_called_examined() -> None:
     long = conv(msg("l", "varnish " * (MAX_WROTE // 8) + "costs 9."))
-    assert refusal("varnish", long) == (UNKNOWN, ("the end of long messages in: a",))
+    assert refusal("varnish", long) == (unknown(1, 1), ("the end of long messages in: a",))
 
 
 @pytest.mark.parametrize("field", ["subject", "from_header", "to_header", "cc_header"])
@@ -352,7 +381,7 @@ def test_a_header_cut_short_is_not_called_examined(field: str, over: int) -> Non
     long = {field: "x" * (size - 8) + " varnish"}
     body = "Hello." if field in ("subject", "from_header") else "varnish"
     cut = conv(replace(msg("h", body), **long), replace(msg("i", "varnish"), **long))
-    expected = (UNKNOWN, ("the end of long headers in: a",)) if over else (REFUSAL, ())
+    expected = (unknown(1, 1), ("the end of long headers in: a",)) if over else (REFUSAL, ())
     assert refusal("varnish", cut) == expected
 
 
@@ -361,7 +390,7 @@ def test_quoted_history_cut_short_is_not_called_examined(over: int) -> None:
     quoted = "\n> " + "y" * (MAX_HISTORY - 2 + over) + "   \n"
     body = "varnish" + quoted
     long = replace(msg("h", body), authored=(Span(0, 7),))
-    expected = (UNKNOWN, ("the end of long quoted history in: a",)) if over else (REFUSAL, ())
+    expected = (unknown(1, 1), ("the end of long quoted history in: a",)) if over else (REFUSAL, ())
     assert refusal("varnish", conv(long)) == expected
 
 
@@ -371,16 +400,23 @@ def test_a_long_header_where_nothing_matched_costs_no_absence() -> None:
 
 
 def test_cuts_are_named_only_for_conversations_that_were_shown() -> None:
-    many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in "abcdef"]
-    last = replace(conv(msg("cg", "varnish came", subject="van " * MAX_HEADER)), letter="g")
+    many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in "abcdefgh"]
+    last = replace(conv(msg("ci", "varnish came", subject="van " * MAX_HEADER)), letter="i")
     found = refusal("varnish", *many, last, *others(7))
-    assert found == (UNKNOWN, ("other matching conversations: g",))
+    assert found == (unknown(TOP, TOP + 1), ("other matching conversations: i",))
 
 
-@pytest.mark.parametrize("question", ["varnish", "zebras"])
-def test_mail_that_was_not_read_is_not_called_absent(question: str) -> None:
+@pytest.mark.parametrize(("question", "shared"), [("varnish", 1), ("zebras", 0)])
+def test_mail_that_was_not_read_is_not_called_absent(question: str, shared: int) -> None:
     found = refusal(question, conv(msg("a", "varnish")), unread=("files: 1",))
-    assert found == (UNKNOWN, ("files: 1",))
+    assert found == (unknown(shared, shared), ("files: 1",))
+
+
+@pytest.mark.parametrize("sharing", [TOP + 1, 19])
+def test_a_search_that_settled_nothing_says_how_many_it_read_and_of_how_many(sharing: int) -> None:
+    reason, _ = refusal("mast", *masts(sharing), *others(4))
+    said = f"not found in the {TOP} conversations read, of {sharing} that share a word with "
+    assert reason == said + "the question"
 
 
 # Which words of a question count
@@ -408,7 +444,6 @@ def masts(count: int) -> list[Conversation]:
         "What is the colour of the mast?",
         "How did they do it, and who was the mast for?",
         "Why wasn't the mast there?",
-        "Why wasn’t the mast there, Maren, in the harbour?",
     ],
 )
 def test_a_real_negative_is_reachable_and_takes_one_call(question: str) -> None:
@@ -420,21 +455,21 @@ def test_a_real_negative_is_reachable_and_takes_one_call(question: str) -> None:
     assert "mast" in shown["messages"][0]["wrote"]
 
 
-def test_a_relevant_seventh_conversation_still_leaves_it_open() -> None:
+def test_a_relevant_ninth_conversation_still_leaves_it_open() -> None:
     model = Model()
     result = answer("What is the colour of the mast?", [*masts(TOP), *harbour()], model)
-    assert (result.reason, len(model.calls)) == (UNKNOWN, 1)
+    assert (result.reason, len(model.calls)) == (unknown(TOP, TOP + 1), 1)
     (left,) = result.unexamined
     assert left.startswith("other matching conversations: ") and "," not in left
 
 
 def test_what_is_left_out_is_what_retrieval_would_have_shown_next() -> None:
-    boxes = [*masts(8), *harbour()]
+    boxes = [*masts(8), *harbour(4)]
     question = "Maren, what of the mast in the harbour?"
     shown = {c.letter for c in retrieve(question, boxes)}
     (left,) = answer(question, boxes, Model()).unexamined
     rest = set(left.partition(": ")[2].split(", "))
-    assert shown | rest == {c.letter for c in masts(8)} | {"y"} and not shown & rest
+    assert shown | rest == {c.letter for c in boxes} and not shown & rest
 
 
 def test_a_synonym_is_not_found_and_the_model_is_not_asked() -> None:
@@ -452,24 +487,30 @@ def papers(count: int) -> list[Conversation]:
     return [letter(f"p{i}", "About the paper.") for i in range(count)]
 
 
-@pytest.mark.parametrize(("having", "kind"), [(7, UNKNOWN), (8, UNKNOWN), (9, REFUSAL)])
-def test_a_word_is_frequent_in_more_than_half_of_the_conversations(having: int, kind: str) -> None:
-    boxes = [*papers(having), *others(15 - having), letter("mast", "The mast.")]
-    assert len(boxes) == 16
-    assert answer("paper mast", boxes, Model()).reason == kind
+# "Mast" is in one long conversation. The other words make the rest outrank it, unless frequent.
+def first_found(having: int, total: int) -> str:
+    words = "paper order roll tray ink van crate label"
+    boxes = [letter(f"p{i}", words) for i in range(having)]
+    boxes += [*others(total - having - 1), letter("mast", "mast " + "quay " * 3000)]
+    assert len(boxes) == total
+    return ids(f"{words} mast", *boxes)[0]
 
 
-@pytest.mark.parametrize(("having", "kind"), [(6, UNKNOWN), (7, REFUSAL)])
-def test_with_fewer_than_eight_conversations_no_word_is_frequent(having: int, kind: str) -> None:
-    boxes = [*papers(having), letter("mast", "The mast.")]
-    assert answer("paper mast", boxes, Model()).reason == kind
+@pytest.mark.parametrize(("having", "first"), [(7, "p0"), (8, "p0"), (9, "mast")])
+def test_a_word_is_frequent_in_more_than_half_of_the_conversations(having: int, first: str) -> None:
+    assert first_found(having, 16) == first
+
+
+@pytest.mark.parametrize(("having", "first"), [(6, "p0"), (7, "mast")])
+def test_with_fewer_than_eight_conversations_no_word_is_frequent(having: int, first: str) -> None:
+    assert first_found(having, having + 1) == first
 
 
 def test_a_frequent_word_still_ranks_what_another_word_matched() -> None:
     boxes = [conv(msg(f"c{i}", "ledger")) for i in range(9)]
     both = conv(msg("both", "ledger mast"))
     found = ids("ledger mast", conv(msg("one", "quay mast")), *boxes, both)
-    assert found == ["both", "one", "c0", "c1", "c2", "c3"]
+    assert found == ["both", "one", *(f"c{i}" for i in range(6))]
 
 
 def test_a_conversation_is_not_examined_first_for_its_frequent_words() -> None:
@@ -479,16 +520,20 @@ def test_a_conversation_is_not_examined_first_for_its_frequent_words() -> None:
     assert ids(f"{words} mast", *loud, long)[0] == "long"
 
 
-@pytest.mark.parametrize("question", ["Which paper?", "Which paper do we keep in zebras?"])
-def test_the_paper_company_is_never_told_its_answer_is_absent(question: str) -> None:
+@pytest.mark.parametrize(
+    ("question", "rarer"),
+    [("Which paper?", 0), ("Which paper do we keep in zebras?", 0), ("Which paper, for lunch?", 4)],
+)
+def test_the_paper_company_is_never_told_its_answer_is_absent(question: str, rarer: int) -> None:
     # The answer is in a conversation with nothing but the frequent word, which is not shown.
     boxes = [*papers(20), letter("answer", "We stock the cream paper."), *others(4)]
     model = Model()
     result = answer(question, boxes, model)
-    assert (result.reason, result.settled, result.look_at) == (UNKNOWN, False, ())
-    assert result.unexamined == (
-        "other matching conversations: p6, p7, p8, p9, p10, p11, p12, p13, and 7 more",
-    )
+    assert (result.reason, result.look_at) == (unknown(TOP, 21 + rarer), ())
+    assert not result.settled
+    next_up = ", ".join(f"p{n}" for n in range(TOP - rarer, TOP - rarer + 8))
+    more = f"and {21 + rarer - TOP - 8} more"
+    assert result.unexamined == (f"other matching conversations: {next_up}, {more}",)
     ((_, _, prompt),) = model.calls
     assert len(json.loads(prompt)["conversations"]) == TOP and "cream" not in prompt
 
@@ -502,42 +547,48 @@ def test_the_paper_companys_answer_is_found_when_there_is_room_to_show_it() -> N
 
 def test_frequent_words_alone_give_a_negative_if_all_their_conversations_were_shown() -> None:
     model = Model()
-    assert answer("Which paper?", [*papers(6), *others(5)], model).reason == REFUSAL
+    assert answer("Which paper?", [*papers(TOP), *others(TOP - 1)], model).reason == REFUSAL
     assert len(model.calls) == 1
 
 
-def test_a_rarer_word_that_matches_lets_the_frequent_one_go_unexamined() -> None:
-    result = answer("Which paper is it, the mast?", [*papers(20), *masts(1)], Model())
-    assert (result.reason, result.unexamined) == (REFUSAL, ())
+@pytest.mark.parametrize(("papered", "kind"), [(TOP - 1, REFUSAL), (TOP, unknown(TOP, TOP + 1))])
+def test_one_unread_match_through_a_frequent_word_keeps_it_open(papered: int, kind: str) -> None:
+    # "Mast" matched and was read whole, and only the last paper conversation was not.
+    boxes = [*papers(papered), *masts(1), *others(2)]
+    result = answer("Which paper is it, the mast?", boxes, Model())
+    left = () if kind == REFUSAL else (f"other matching conversations: p{TOP - 1}",)
+    assert (result.reason, result.unexamined, result.settled) == (kind, left, kind == REFUSAL)
 
 
 @pytest.mark.parametrize("missing", ["zebras", "colour zebras"])
 def test_one_rarer_word_that_matches_nothing_keeps_it_open(missing: str) -> None:
     result = answer(f"paper mast {missing}", [*papers(20), *masts(1)], Model())
-    assert result.reason == UNKNOWN and "p5, p6, p7" in result.unexamined[0]
+    assert result.reason == unknown(TOP, 21) and f"p{TOP - 1}, p{TOP}" in result.unexamined[0]
 
 
 def test_a_rarer_word_only_in_what_was_not_shown_whole_keeps_it_open() -> None:
     thread = [msg(f"n{i}", "The mast.") for i in range(MAX_MESSAGES + 1)]
     boxes = [*papers(20), replace(conv(*thread), letter="long")]
     result = answer("paper mast", boxes, Model())
-    assert result.reason == UNKNOWN
+    assert result.reason == unknown(TOP, 21)
     others_left, older = result.unexamined
-    assert others_left.startswith("other matching conversations: p5, p6")
+    assert others_left.startswith(f"other matching conversations: p{TOP - 1}, p{TOP}")
     assert older == "older messages in: long"
 
 
-def test_an_unexamined_match_of_a_rarer_word_is_named_without_the_frequent_ones() -> None:
+def test_unexamined_matches_of_rarer_words_are_named_before_the_frequent_ones() -> None:
     result = answer("paper mast", [*papers(20), *masts(TOP + 1)], Model())
-    left = ("other matching conversations: m6",)
-    assert (result.reason, result.unexamined) == (UNKNOWN, left)
+    first = f"other matching conversations: m{TOP}, p0, p1, p2, p3, p4, p5, p6, and 13 more"
+    assert (result.reason, result.unexamined) == (unknown(TOP, TOP + 21), (first,))
 
 
-@pytest.mark.parametrize(("extra", "kind"), [("", REFUSAL), (" zebras", UNKNOWN)])
-def test_a_frequent_conversation_cut_short_counts_like_one_left_out(extra: str, kind: str) -> None:
+@pytest.mark.parametrize("extra", ["", " zebras"])
+def test_a_frequent_conversation_cut_short_is_not_called_examined(extra: str) -> None:
     cut = letter("cut", "paper " * MAX_WROTE)
     boxes = [cut, *papers(4), *others(3), letter("mast", "The mast.")]
-    assert answer(f"paper mast{extra}", boxes, Model()).reason == kind
+    result = answer(f"paper mast{extra}", boxes, Model())
+    left = ("the end of long messages in: cut",)
+    assert (result.reason, result.unexamined) == (unknown(6, 6), left)
 
 
 def test_an_ordinary_mailbox_gives_a_real_negative() -> None:
@@ -566,7 +617,7 @@ def test_a_name_in_every_address_line_is_not_called_absent(header: str, question
     assert (result.reason, len(result.look_at)) == (UNCHECKED, 9)
     mast = letter("mast", "The mast.")
     assert answer("Did Maren see the mast?", [*boxes, mast], Model()).reason == UNCHECKED
-    assert answer("Did Maren do the mast?", [*boxes, mast], Model()).reason == REFUSAL
+    assert answer("Did Maren do the mast?", [*boxes, mast], Model()).reason == UNCHECKED
 
 
 @pytest.mark.parametrize(
@@ -620,12 +671,19 @@ def test_the_readme_lists_the_outcomes_and_the_words_that_are_not_searched() -> 
     text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     readme = " ".join(text.split())
     assert "two refusals" not in readme
-    assert REFUSAL in readme and UNKNOWN in readme and UNCHECKED in readme
+    assert REFUSAL in readme and UNCHECKED in readme
+    assert UNKNOWN.format(read="N", of="M") in readme and "established" not in readme
     assert "exit code 0" in readme and "exit code 3" in readme and "exit code 2" in readme
-    assert (
-        "conversations that share only a frequent word with it may go unexamined when every rarer "
-        "word of the question is in a conversation that was examined"
-    ) in readme
+    for part in (
+        "every conversation that shares a word with the question was shown to Claude whole and it "
+        "made no claims, or when none shares one, and no mail was unread",
+        "mail that shares only words found in more than half of them is shown last, but it counts: "
+        "if any of it goes unread, the answer is not `not in this mailbox`",
+        "`ask` the eight that best match",
+    ):
+        assert part in readme, part
+    for gone in ("is frequent, and", "one gap", "may go unexamined"):
+        assert gone not in readme, gone
     assert "a negative means that no message with those words answered it" in readme
     listed = readme.partition("Not searched for: ")[2].partition(".")[0]
     assert sorted(listed.split()) == sorted(FUNCTION_WORDS)
@@ -749,13 +807,13 @@ LONG = b"From: a@b.example\n\n" + b"word\n" * 20_000
         (LONG, "long messages cut short: 1"),
     ],
 )
-@pytest.mark.parametrize("question", [QUESTION, "zebras"])
+@pytest.mark.parametrize(("question", "shared"), [(QUESTION, 1), ("zebras", 0)])
 def test_the_mail_that_was_not_read_is_stated(
-    ask: Any, box: Path, raw: bytes, says: str, question: str
+    ask: Any, box: Path, raw: bytes, says: str, question: str, shared: int
 ) -> None:
     (box / "2.eml").write_bytes(raw)
     code, out, _ = ask(NOTHING, question)
-    assert code == 3 and out == f"{UNKNOWN}\n  not examined: {says}\n"
+    assert code == 3 and out == f"{unknown(shared, shared)}\n  not examined: {says}\n"
 
 
 def test_a_mailbox_over_its_limits_was_not_all_examined(
@@ -764,7 +822,7 @@ def test_a_mailbox_over_its_limits_was_not_all_examined(
     monkeypatch.setattr("inboxview.mail.MAX_FILES", 0)
     code, out, _ = ask(NOTHING, "zebras")
     assert code == 3
-    assert out == f"{UNKNOWN}\n  not examined: part of this mailbox, which was not read\n"
+    assert out == f"{unknown(0, 0)}\n  not examined: part of this mailbox, which was not read\n"
 
 
 def test_a_failure_is_not_printed_as_a_refusal(ask: Any) -> None:

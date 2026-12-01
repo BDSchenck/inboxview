@@ -51,7 +51,7 @@ sets it for its session, so that the session keeps to one mailbox.
   some of what it quotes, with addresses, subjects and dates. `ask` adds your question, and `eval`
   uses only the synthetic mailbox.
 - `triage` uses the conversations that only the rules have judged, `draft` the one you name, and
-  `ask` the six that best match your words, or none if no word that counts matches.
+  `ask` the eight that best match your words, or none if no word that counts matches.
 - `manager` opens Claude Code in this terminal, under your own account. Whatever a command prints in
   that session goes to Anthropic, and so does what you type there. Two commands are allowed in
   advance: `inboxview list`, the letter, who with the address, class, age, subject and suspicious
@@ -88,25 +88,24 @@ command, which it finds on `PATH` but never in the current directory.
   or over its limit or quotes words that are not there, is shown as the rules judged it, with a notice.
 - `ask` ends in one of three ways:
   - Settled, exit code 0: claims, each with a quote that is verbatim in a message; or `not in this
-    mailbox`, when every conversation that matches the question was shown to Claude whole and
-    nothing in it answered.
+    mailbox`, when every conversation that shares a word with the question was shown to Claude whole
+    and it made no claims, or when none shares one, and no mail was unread.
   - Not checked, exit code 3: `an answer may be there, but it could not be checked`, with the
     letters to look at. A quote failed its check, the answer stands where it cannot be quoted, or a
     word of the question is only in an address or in quoted history.
-  - Not established, exit code 3: `could not be established from the messages examined`. Something
-    was left out or unread, and is named, with at most eight letters to a line.
+  - Not found, exit code 3: `not found in the N conversations read, of M that share a word with the
+    question`. Something was left out or unread, and is named, with at most eight letters to a line.
 - The search behind `ask` is by words, so a negative means that no message with those words answered
   it. A message that says the same in other words is not found. Accents and case make no difference.
   Words that hold English together do not count, unless a capital shows one to be a name ("IT",
   "Will"), and a question with no other words is turned down, exit code 2, and Claude is not asked.
-  In a mailbox of eight or more conversations, a word in more than half of them is frequent, and
-  mail that shares nothing rarer with the question is shown last. `not in this mailbox` has one gap:
-  conversations that share only a frequent word with it may go unexamined when every rarer word of
-  the question is in a conversation that was examined. Not searched for: what which who whom whose
-  when where why how a an the this that these those there here am is are was were be been being do
-  does did have has had can could will would shall should must i me my we us our you your he him his
-  she her they them their it its in on at by to from of for with about into and or but if than then
-  so because as not no any some many much.
+  Words are looked for in subjects, From lines and what the sender wrote. In a mailbox of eight or
+  more conversations, mail that shares only words found in more than half of them is shown last,
+  but it counts: if any of it goes unread, the answer is not `not in this mailbox`. Not searched
+  for: what which who whom whose when where why how a an the this that these those there here am is
+  are was were be been being do does did have has had can could will would shall should must i me
+  my we us our you your he him his she her they them their it its in on at by to from of for with
+  about into and or but if than then so because as not no any some many much.
 - `draft` addresses its reply from the headers of the message it answers, stops at a conversation
   marked `suspicious`, and produces text and nothing else. `--body` uses your own words, and `--out` never replaces a file.
 - `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail

@@ -55,8 +55,8 @@ NOTICE = (
     "quoted evidence of one conversation, not its message bodies, and `inboxview list` the letter, "
     "who with the address, class, age, subject and suspicious mark of all of them. `inboxview ask` "
     "gives it claims with the quotes behind them, or says `not in this mailbox`, `an answer may be "
-    "there, but it could not be checked`, with letters, or `could not be established from the "
-    "messages examined`, with what was not examined."
+    "there, but it could not be checked`, with letters, or `not found in the N conversations read, "
+    "of M that share a word with the question`, with what was not examined."
 )
 
 _BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')

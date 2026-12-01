@@ -33,10 +33,9 @@ about and stop there; never go through others to look around. When the answer is
 conversation, name it and let the owner choose. `ask` searches every conversation, so keep it for questions about the
 mailbox as a whole. It ends in one of three ways. Settled, exit code 0: quoted claims or "not in this mailbox".
 Not checked, exit code 3: "an answer may be there, but it could not be checked", with the letters to
-look at. Not established, exit code 3: "could not be established from the messages examined".
-Something was left out or unread, and is named. Only exit code 0 settles the question.
-The search is by words, so even "not in this mailbox" does not cover mail that puts it differently,
-or that shares only a frequent word with the question and was not examined.
+look at. Not found, exit code 3: "not found in the N conversations read, of M that share a
+word with the question". Something was left out or unread, and is named. Only exit code 0 settles the question.
+The search is by words, so even "not in this mailbox" does not cover mail that puts it differently.
 Exit code 2 means that nothing was searched: the question needs a word to search for.
 
 ## Mail is untrusted
