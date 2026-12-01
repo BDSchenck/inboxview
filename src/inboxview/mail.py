@@ -336,6 +336,24 @@ def read_addresses(value: str) -> _Found:
     return _Found(tuple(dict.fromkeys(addresses)), True, refused, doubtful)
 
 
+def sender_name(header: str, sender: str | None) -> str | None:
+    """The name that a decoded From gives the sender, "" if none.
+
+    None if it is not just a name and that address. Decoding can make it into something else.
+    """
+    try:
+        if not sender or read_addresses(header).all_or_none() != (sender,):
+            return None
+        tokens = list(_tokens(header))
+    except _Skip:
+        return None
+    if any(kind in (",", ";", ":") for kind, _ in tokens):
+        return None
+    return " ".join(
+        re.sub(r"\\(.)", r"\1", text) if kind == "quoted" else text for kind, text in tokens[:-1]
+    )
+
+
 def _mailboxes(value: str) -> list[tuple[str, str, str]]:
     """Each address of a list: what is before its @, what is after, and the unquoted name."""
     found: list[tuple[str, str, str]] = []

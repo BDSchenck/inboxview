@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import get_args
 
+from inboxview.mail import read_addresses
 from inboxview.model import (
     BackendError,
     BackendName,
@@ -20,7 +22,7 @@ from inboxview.model import (
 )
 
 # Changing any rule or phrase must change this, so that cached judgements are redone.
-RULES_VERSION = "3"
+RULES_VERSION = "4"
 
 # ---------------------------------------------------------------------------------------------------
 # Every phrase the rules know. All are matched case-insensitively within one sentence of one authored
@@ -130,8 +132,9 @@ BULK_PRECEDENCE = frozenset({"bulk", "junk", "list"})
 # Rules whose evidence is an ask that is still open.
 ASK_RULES = frozenset({"approval", "choice", "question", "request"})
 UNSAFE_ADDRESS = "address_cannot_be_used_safely"
+OWN_IN_NAME = "own_domain_in_name"
 SUSPICION_RULES = frozenset(
-    {"lookalike_domain", "suspect_from", "suspect_reply_to", UNSAFE_ADDRESS}
+    {"lookalike_domain", OWN_IN_NAME, "suspect_from", "suspect_reply_to", UNSAFE_ADDRESS}
 )
 
 _MAX_QUOTE = 200
@@ -155,6 +158,7 @@ _REPLY_PREFIX = _compile((REPLY_PREFIX,))
 _SENTENCE = re.compile(r"""[^\s].*?(?:[.?!]+["')\]”’]*(?=\s|$)|$)""", re.DOTALL)
 _QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 _SPELLED = re.compile(r"""(?P<local>[^\s<>@,;:"]+)@(?P<domain>[^\s<>@,;:"]+)""")
+_BETWEEN = re.compile(r"""[\s<>()\[\]",;:'|/]+""")
 _ENDS_AS_QUESTION = re.compile(r"""\?[?!]*["')\]”’]*$""")
 
 
@@ -390,10 +394,7 @@ def _refused_own_in_to(message: Message, own: frozenset[str]) -> str | None:
     The domains are compared unconverted: an own xn-- name as the letters it stands for, and only
     ASCII letters in lower case, so a sharp s is neither ss nor a capital sharp s.
     """
-    mine = {
-        (local, ".".join(map(_letters, domain.split("."))))
-        for local, _, domain in (a.rpartition("@") for a in own)
-    }
+    mine = _in_letters(own)
     for item in _QUOTED.sub("", message.to_header).split(","):
         # As in the reader: what is in the brackets counts, and a name before them does not.
         found = _SPELLED.search(item.rpartition("<")[2])
@@ -402,6 +403,15 @@ def _refused_own_in_to(message: Message, own: frozenset[str]) -> str | None:
             if not domain.isascii() and (found["local"].casefold(), domain) in mine:
                 return found.group()
     return None
+
+
+def _in_letters(own: frozenset[str]) -> set[tuple[str, str]]:
+    """Each own address as its local part and its domain in letters."""
+    return {(a.rpartition("@")[0], _spelled_out(_domain(a))) for a in own}
+
+
+def _spelled_out(domain: str) -> str:
+    return ".".join(map(_letters, domain.split(".")))
 
 
 def _letters(label: str) -> str:
@@ -444,33 +454,82 @@ def _is_program(message: Message) -> bool:
 
 
 def _suspicion(message: Message, own: frozenset[str]) -> list[Evidence]:
-    return _unsafe_address(message, own) + _impersonation(message, own)
+    checks = (_unsafe_address, _impersonation, _own_in_name)
+    return [e for check in checks for e in check(message, own)]
 
 
 def _unsafe_address(message: Message, own: frozenset[str]) -> list[Evidence]:
-    """An ask from or to an address the reader refused, because it could be somebody else's."""
+    """An ask from or to an address the reader refused, because it could be somebody else's.
+
+    A From that is only ill-formed, such as `Orr, Nadia <nadia@client.example>`, is not a sign of it.
+    """
     ask = _ask(message, own)
     if ask is None:
         return []
     cited = []
-    if message.sender is None:
+    if message.sender is None and _names_unsafe(message.from_header):
         cited.append(_whole(message, "from_header", UNSAFE_ADDRESS))
     if _own_in_to(message, own) is None:
         cited.append(replace(ask.addressee, rule=UNSAFE_ADDRESS))
     return cited
 
 
+def _names_unsafe(header: str) -> bool:
+    """Whether it names two domains, or one that the reader refuses to convert."""
+    if any(read_addresses(f"x@{domain}").refused for _, domain in _address_like(header)):
+        return True
+    return len({domain for _, domain in _shown(header)}) > 1
+
+
+def _address_like(text: str) -> Iterator[tuple[str, str]]:
+    """Whatever looks like an address, however the header is put together, as local part and domain."""
+    for word in _BETWEEN.split(text):
+        pieces = word.split("@")
+        yield from ((a, b) for a, b in zip(pieces, pieces[1:], strict=False) if a and b)
+
+
+def _shown(text: str) -> Iterator[tuple[str, str]]:
+    """The same as a reader would see it: no invisible characters, and each xn-- name as letters."""
+    plain = unicodedata.normalize("NFKC", text).replace("\\", "")
+    plain = "".join(c for c in plain if unicodedata.category(c) != "Cf").lower()
+    for local, rest in _address_like(plain):
+        domain = re.match(r"[\w.-]*", rest)
+        if domain is not None and domain.group().strip("."):
+            yield local, _spelled_out(domain.group().strip("."))
+
+
+def _own_in_name(message: Message, own: frozenset[str]) -> list[Evidence]:
+    """An address of the owner's domain in a From whose real address is not there.
+
+    At a public mail domain, only an address of the owner's counts. The whole header is looked at:
+    what it holds besides the sender's address is the name, or a comment that is shown as one.
+    """
+    mine = _in_letters(own)
+    if message.sender is None or any(_within(_domain(message.sender), _domain(a)) for a in own):
+        return []
+    for local, domain in _shown(message.from_header):
+        if (local, domain) in mine or any(
+            _within(domain, ours) for _, ours in mine if ours not in PUBLIC_MAIL_DOMAINS
+        ):
+            return [_whole(message, "from_header", OWN_IN_NAME)]
+    return []
+
+
+def _domain(address: str) -> str:
+    return address.rpartition("@")[2].casefold()
+
+
 def _impersonation(message: Message, own: frozenset[str]) -> list[Evidence]:
-    domains = {a.rpartition("@")[2].casefold() for a in own} - PUBLIC_MAIL_DOMAINS
+    domains = {_domain(a) for a in own} - PUBLIC_MAIL_DOMAINS
     if message.sender is None:
         return []
-    domain = message.sender.rpartition("@")[2].casefold()
+    domain = _domain(message.sender)
     if not any(_within(domain, d) for d in domains):
         if domain in PUBLIC_MAIL_DOMAINS or not any(_resembles(domain, d) for d in domains):
             return []
         return [_address(message, "from_header", "lookalike_domain", message.sender)]
     for address in message.reply_to:
-        reply_domain = address.rpartition("@")[2].casefold()
+        reply_domain = _domain(address)
         if address.casefold() not in own and not any(_within(reply_domain, d) for d in domains):
             return [
                 _address(message, "from_header", "suspect_from", message.sender),

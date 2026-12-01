@@ -390,7 +390,9 @@ def test_a_question_from_a_refused_address_is_in_needs_you_and_suspicious(
         assert part in needs_you, part
     assert cli.main(["explain", "a", *common]) == 0
     out = capsys.readouterr().out
-    assert "decide, because Anna asks for a decision" in out and "Suspicious" in out
+    # No name stands for an address that was refused.
+    assert f"decide, because Anna <anna@{SHARP}> asks for a decision" in " ".join(out.split())
+    assert "Suspicious" in out
     assert "address cannot be used safely  ·  from" in out and f"anna@{SHARP}" in out
 
 
@@ -484,3 +486,133 @@ def test_the_unsafe_address_is_kept_when_claude_decides(tmp_path: Path) -> None:
     proposal = replace(baseline, actor="claude", evidence=baseline.evidence[:1], suspicious=False)
     decision = state._accept(conversation, baseline, proposal)
     assert decision.suspicious and UNSAFE in cited(decision)
+
+
+# What the From shows, over the address it is really from.
+
+JO = "jo@paper.example"
+OWN_IN_NAME = "own_domain_in_name"
+
+
+def sent(tmp_path: Path, sender: str, body: str = "Boxes arrived.", *own: str) -> Decision:
+    return read(eml(tmp_path / "mail", own[0] if own else JO, sender, body), *(own or (JO,)))
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "boss@paper.example <x@other.example>",
+        '"boss@paper.example" <x@other.example>',
+        '"Boss (BOSS@Paper.Example)" <x@other.example>',
+        "\"'boss@paper.example' via Desk\" <x@other.example>",
+        '"bo\\ss@pa\\per.example" <x@other.example>',
+        "x@other.example (boss@paper.example)",
+        "=?utf-8?q?boss=40paper=2Eexample?= <x@other.example>",
+        "=?utf-8?b?Ym9zc0BwYXBlci5leGFtcGxl?= <x@other.example>",
+        "=?utf-8?q?boss=40pap?= =?utf-8?q?er=2Eexample?= <x@other.example>",
+        "boss@pa\u200bper.example <x@other.example>",  # nothing shows between the letters
+        "boss\uff20paper.example <x@other.example>",
+        "jo@paper.example <x@other.example>",  # the owner's own address
+        "boss@mail.paper.example <x@other.example>",
+        '"boss@paper.example@y.example" <x@other.example>',
+        "boss@paper.example <x@notpaper.example>",
+        "boss@paper.example <x@paper.example.other.example>",
+    ],
+)
+@pytest.mark.parametrize("body", ["Boxes arrived.", "Can you approve the payment?"])
+def test_a_name_that_shows_our_domain_over_an_outside_address_is_suspicious(
+    tmp_path: Path, sender: str, body: str
+) -> None:
+    decision = sent(tmp_path, sender, body)
+    assert decision.suspicious
+    (shown,) = (e for e in decision.evidence if e.rule == OWN_IN_NAME)
+    assert shown.field == "from_header" and "x@" in shown.quote and "example" in shown.quote
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "ann@client.example <x@other.example>",  # an address, but not ours
+        "boss@notpaper.example <x@other.example>",
+        "boss@paper.example.client.example <x@other.example>",
+        '"Paper at paper.example" <x@other.example>',  # no address
+        '"Nadia @ Paper" <x@other.example>',
+        "boss@paper.example <x@paper.example>",  # the real sender is ours
+        "boss@paper.example <x@mail.paper.example>",
+        "jo@paper.example <jo@paper.example>",
+        "Nadia <nadia@client.example>",
+    ],
+)
+def test_other_names_are_not_suspicious(tmp_path: Path, sender: str) -> None:
+    assert not sent(tmp_path, sender).suspicious
+
+
+def test_a_name_that_shows_our_domain_in_its_own_letters_is_suspicious(tmp_path: Path) -> None:
+    shown = f"boss@{SHARP} <x@other.example>"
+    assert OWN_IN_NAME in cited(sent(tmp_path, shown, "Boxes arrived.", OWN_SHARP))
+
+
+@pytest.mark.parametrize(
+    ("sender", "flagged"),
+    [
+        ("sam@gmail.com <x@other.example>", True),  # the owner's own address
+        ("omar@gmail.com <x@other.example>", False),  # anyone may have one there
+        ("sam@gmail.com <omar@gmail.com>", False),
+    ],
+)
+def test_at_a_public_mail_domain_only_the_own_address_counts(
+    tmp_path: Path, sender: str, flagged: bool
+) -> None:
+    assert sent(tmp_path, sender, "Hello there.", "sam@gmail.com").suspicious == flagged
+
+
+def test_an_own_domain_in_the_name_is_kept_when_claude_decides(tmp_path: Path) -> None:
+    box = eml(tmp_path / "mail", JO, "boss@paper.example <x@other.example>", "Please send it.")
+    conversation = Conversation("c1", "a", "r", read_mailbox(box).messages)
+    baseline = RulesBackend().judge(conversation, own=frozenset({JO}))
+    proposal = replace(baseline, actor="claude", evidence=baseline.evidence[:1], suspicious=False)
+    decision = state._accept(conversation, baseline, proposal)
+    assert decision.suspicious and OWN_IN_NAME in cited(decision)
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "Orr, Nadia <nadia@client.example>",
+        "Nadia <nadia@client.example> (desk) x",
+        "Nadia [Desk] <nadia@client.example>",
+        "Orr, nadia@client.example <nadia@client.example>",  # one domain, twice
+        "Nadia <nadia@client.example",
+        "=?utf-8?q?Nadia_=3Cnadia=40client=2Eexample=3E?=",
+        "Orr, Nadia <nadia@b\u00fccher.example>",
+        "Nadia Orr",
+    ],
+)
+def test_a_merely_ill_formed_from_is_not_suspicious_but_has_no_sender(
+    tmp_path: Path, sender: str
+) -> None:
+    decision = sent(tmp_path, sender, "Can you approve the proof?")
+    (message,) = read_mailbox(tmp_path / "mail").messages
+    assert message.sender is None
+    assert (decision.kind, decision.suspicious, decision.protected) == ("decide", False, True)
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "Orr, Nadia nadia@client.example <x@other.example>",
+        "boss@paper.example <x@other.example",
+        "<nadia@client.example> <x@other.example>",
+        "nadia@client.example, x@other.example",
+        '"nadia@client.example" <x@other.example> x',
+        f"Orr, Nadia <nadia@{SHARP}>",  # ill-formed, and a domain that is refused
+        f"=?utf-8?q?Orr=2C_Nadia?= <nadia@{SHARP}>",  # only its decoded form is ill-formed
+    ],
+)
+def test_a_from_that_names_two_domains_or_a_refused_one_is_suspicious(
+    tmp_path: Path, sender: str
+) -> None:
+    decision = sent(tmp_path, sender, "Can you approve the proof?")
+    (message,) = read_mailbox(tmp_path / "mail").messages
+    assert message.sender is None and decision.suspicious
+    assert cited(decision)[UNSAFE] == message.from_header

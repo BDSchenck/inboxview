@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import fields as fields_of
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from inboxview.claude import (
     prompt_text,
 )
 from inboxview.draft import DRAFT_SCHEMA, DRAFT_SYSTEM
+from inboxview.mail import PartlyRead
 from inboxview.model import BackendError, Conversation, Entry, Message, Span, validate_evidence
 from inboxview.replay import RecordingBackend, ReplayBackend
 
@@ -958,6 +960,13 @@ def test_a_cached_clearing_made_on_part_does_not_stand(box: Box, in_file: bool) 
 
 
 LONG_HEADER, HEADER_CUT = "x" * 201, "the end of a long header"
+UNREAD, NO_TEXT = "inline text that could not be read", "a message with no readable text"
+
+
+def partly(message: Message) -> PartlyRead:
+    return PartlyRead(**{f.name: getattr(message, f.name) for f in fields_of(message)})
+
+
 QUOTED = replace(msg(), body=TELL + "q" * 801, authored=(Span(0, len(TELL)),))
 
 
@@ -975,12 +984,117 @@ QUOTED = replace(msg(), body=TELL + "q" * 801, authored=(Span(0, len(TELL)),))
         ([replace(msg(), to_header=LONG_HEADER)], (HEADER_CUT,)),
         ([replace(msg(), cc_header=LONG_HEADER, subject=LONG_HEADER)], (HEADER_CUT,)),
         ([QUOTED], ("the end of long quoted history",)),
+        ([msg(), msg("x-2", body="")], (NO_TEXT,)),
+        ([partly(msg())], (UNREAD,)),
+        # Noted for a message that the bounds leave out, too.
+        ([partly(msg("x"))] + [msg(f"x-{i}") for i in range(12)], (UNREAD, "older messages")),
+        ([msg("x", body="")] + [msg(f"x-{i}") for i in range(12)], (NO_TEXT, "older messages")),
     ],
 )
 def test_every_cut_is_carried_on_the_decision(
     messages: list[Message], cut: tuple[str, ...]
 ) -> None:
     assert judge(OK, *messages).cut == cut
+
+
+# Text that was not read. The rules see a request in what was, and Claude may not clear it.
+
+SAID = "The press ran well today. Please send the file."
+HEAD = (
+    "From: Nadia <nadia@reedprint.example>\r\nTo: {to}\r\nSubject: Proof\r\n"
+    "Date: Thu, 15 Jan 2026 {hour}:00:00 +0000\r\nMessage-ID: <{id}@x.example>\r\n"
+)
+PARTS = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+HTML = "Content-Type: text/html\r\n\r\n<p>Please approve the price.</p>\r\n"
+NOT_READ = {
+    "html beside it": PARTS + f"--b\r\n\r\n{SAID}\r\n--b\r\n{HTML}--b--\r\n",
+    "unknown charset": PARTS + f"--b\r\n\r\n{SAID}\r\n--b\r\nContent-Type: text/plain; "
+    "charset=x-none\r\n\r\nThe price is below.\r\n--b--\r\n",
+    "broken utf-8": f"Content-Type: text/plain; charset=utf-8\r\n\r\n{SAID} \udcff\r\n",
+}
+WHOLE = f"\r\n{SAID}\r\n"
+
+
+def write(box: Box, rest: str, name: str = "one", hour: int = 11, extra: str = "") -> None:
+    text = HEAD.format(to=ME, hour=hour, id=name) + extra + rest
+    (box.root / f"{name}.eml").write_bytes(text.encode("utf-8", "surrogateescape"))
+
+
+@pytest.fixture
+def empty(tmp_path: Path) -> Box:
+    return Box(tmp_path.resolve())
+
+
+def follow_up(box: Box, rest: str) -> None:
+    write(box, WHOLE)
+    write(box, rest, "two", 12, "In-Reply-To: <one@x.example>\r\n")
+
+
+def unread(box: Box, kind: str) -> str:
+    """Put one conversation there that was not all read. The answer is what cut says of it."""
+    if kind in NOT_READ:
+        write(box, NOT_READ[kind])
+        return UNREAD
+    follow_up(box, HTML if kind == "html only" else "\r\n \r\n")
+    return f"{UNREAD}, {NO_TEXT}" if kind == "html only" else NO_TEXT
+
+
+@pytest.mark.parametrize("kind", [*NOT_READ, "html only", "blank"])
+@pytest.mark.parametrize("live", [True, False])
+def test_what_was_not_all_read_is_not_cleared_live_or_replayed(
+    empty: Box, tmp_path: Path, kind: str, live: bool
+) -> None:
+    said = unread(empty, kind)
+    recordings = tmp_path / "answers.jsonl"
+    (entry,) = empty.look().entries
+    RecordingBackend(Fake(UPDATE), recordings).judge(entry.conversation, own=OWN)
+    backend = Fake(UPDATE) if live else ReplayBackend(recordings, "fake-model")
+    snapshot = empty.triage(backend).snapshot
+    assert (only(snapshot).kind, only(snapshot).actor) == ("reply", "rules")
+    assert not only(snapshot).protected
+    assert any(f"{state.PARTLY_SEEN}: {said})" in n for n in snapshot.notices)
+    assert only(empty.look()).kind == "reply"
+
+
+ALTERNATIVE = PARTS.replace("mixed", "alternative")
+
+
+@pytest.mark.parametrize(
+    "rest", [WHOLE, ALTERNATIVE + f"--b\r\n\r\n{SAID}\r\n--b\r\n{HTML}--b--\r\n"]
+)
+@pytest.mark.parametrize("live", [True, False])
+def test_what_was_all_read_may_be_cleared_live_or_replayed(
+    empty: Box, tmp_path: Path, rest: str, live: bool
+) -> None:
+    write(empty, rest)
+    recordings = tmp_path / "answers.jsonl"
+    (entry,) = empty.look().entries
+    RecordingBackend(Fake(UPDATE), recordings).judge(entry.conversation, own=OWN)
+    backend = Fake(UPDATE) if live else ReplayBackend(recordings, "fake-model")
+    assert only(empty.triage(backend).snapshot).actor == "claude"
+    assert only(empty.look()).kind == "fyi"
+
+
+@pytest.mark.parametrize("kind", [*NOT_READ, "html only", "blank"])
+def test_a_clearing_of_the_whole_is_not_used_once_the_content_differs(
+    empty: Box, kind: str
+) -> None:
+    write(empty, WHOLE)
+    assert only(empty.triage(Fake(UPDATE)).snapshot).kind == "fyi"
+    unread(empty, kind)
+    assert (only(empty.look()).kind, only(empty.look()).actor) == ("reply", "rules")
+    assert only(empty.triage(Fake(UPDATE)).snapshot).kind == "reply"
+
+
+def test_a_clearing_cached_before_this_was_noted_does_not_stand(
+    empty: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unread(empty, "html only")
+    with monkeypatch.context() as before:
+        before.setattr(state, "RULES_VERSION", "3")
+        before.setattr(state, "_saw_all", lambda answer: True)
+        assert only(empty.triage(Fake(UPDATE)).snapshot).kind == "fyi"
+    assert only(empty.look()).kind == "reply"
 
 
 # The ids the schema allows
