@@ -36,7 +36,7 @@ from inboxview.rules import RulesBackend
 from inboxview.watch import Shown, View, draw_readout, run_watch
 
 DEMO_NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
-DEMO_OWN = frozenset({"riley@paperlane.example", "riley.marsh@paperlane.example"})
+DEMO_OWN = frozenset({"rowan@paperlane.example", "rowan.marsh@paperlane.example"})
 DEV = files("inboxview") / "data" / "dev"
 # The demo leaves these out. Each injection pair is one conversation twice, as it is and with a
 # payload; these are the copies with the payload. They exist for the evaluation, which compares the
@@ -88,7 +88,7 @@ def _judged(materialize: Callable[[Path], None]) -> Snapshot:
 PROMPT_1 = "catch me up on b"
 PROMPT_2 = "tell Lucía yes, v3 is approved"
 PROMPT_3 = "I sent it, b is done. what about p?"
-BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Riley"
+BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Rowan"
 EXPLAIN_B, EXPLAIN_P, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bpa")
 LUCIA = "lucia@inkwellprint.example"
 DRAFT = f'inboxview draft b --for {LUCIA} --body "{BODY}"'

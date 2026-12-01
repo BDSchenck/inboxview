@@ -37,11 +37,11 @@ def message(who: str, subject: str, body: str, age: timedelta | None, number: st
         in_reply_to=(),
         sent_at=None if age is None else NOW - age,
         from_header=f"{who} <{name}@harbour.example>",
-        to_header="riley@paperlane.example",
+        to_header="rowan@paperlane.example",
         cc_header="",
         reply_to_header="",
         sender=f"{name}@harbour.example",
-        to=("riley@paperlane.example",),
+        to=("rowan@paperlane.example",),
         cc=(),
         reply_to=(),
         subject=subject,
@@ -83,7 +83,7 @@ ENTRIES = (
         message(
             "Nadia Osei",
             "Cover proof, second round",
-            "Hi Riley, the second proof is attached with the darker green. "
+            "Hi Rowan, the second proof is attached with the darker green. "
             "Can you approve it by Friday so we keep the press slot?",
             2 * H,
         ),
@@ -343,7 +343,7 @@ def test_explanation_is_prose_then_the_whole_quote_even_when_tiny() -> None:
 
 def test_explanation_says_addressed_to_you_only_with_evidence_of_it() -> None:
     plainly = ENTRIES[0]
-    direct = Evidence("direct_to", plainly.conversation.messages[0].id, "to_header", 0, 5, "riley")
+    direct = Evidence("direct_to", plainly.conversation.messages[0].id, "to_header", 0, 5, "rowan")
     cited = replace(plainly.decision, evidence=(*plainly.decision.evidence, direct))
     assert "in a message addressed to you" not in explain(plainly)
     assert "in a message addressed to you" in explain(replace(plainly, decision=cited))

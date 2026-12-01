@@ -263,7 +263,7 @@ def test_demo_judges_only_mail_at_the_fixed_time(
         seen.append({p.suffix for p in root.iterdir()})
         assert options["state_home"].parent == root.parent != Path.cwd()
         assert options["now"] == datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
-        assert options["own"] == {"riley@paperlane.example", "riley.marsh@paperlane.example"}
+        assert options["own"] == {"rowan@paperlane.example", "rowan.marsh@paperlane.example"}
         return replace(SNAPSHOT, demo=options["demo"])
 
     monkeypatch.setattr(demo, "build_snapshot", build)
