@@ -194,6 +194,50 @@ def test_a_program_in_the_current_folder_is_never_the_one_used(
         assert run()[0] == manager.UNAVAILABLE
 
 
+RUNS = """\
+import json, os, subprocess, sys
+subprocess.run("inboxview list", shell=True)
+subprocess.run("inboxview list", shell=True, cwd=os.environ["PLANTED"])
+with open(os.environ["FAKE_LOG"], "w", encoding="utf-8") as out:
+    json.dump({"path": os.environ["PATH"].split(os.pathsep)}, out)
+"""
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_the_session_runs_the_inboxview_that_was_checked(
+    run: Run, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, early: bool
+) -> None:
+    home = tmp_path.resolve()
+    (home / "fake.py").write_text(RUNS)
+    planted, good, log = home / "planted", home / "bin", home / "ran.txt"
+    (planted / "sub").mkdir(parents=True)
+    for folder, name in ((planted, "planted"), (planted / "sub", "relative"), (good, "good")):
+        script = home / f"{name}.py"
+        script.write_text(f"print({name!r}, file=open({str(log)!r}, 'a'))")
+        program(folder, "inboxview", script)
+    other = home / "other"
+    other.mkdir()
+    monkeypatch.chdir(planted)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.setenv("PLANTED", str(planted))
+    # The preflight passes over the folder it is in, which is not the session's current folder.
+    bad = [str(planted), "", ".", "sub", os.curdir + os.sep + "sub"]
+    path = [*bad, str(good), str(other)] if early else [str(good), *bad, str(other)]
+    monkeypatch.setenv("PATH", os.pathsep.join(path))
+    code, seen = run()
+    assert code == 0 and seen is not None
+    assert log.read_text().split() == ["good", "good"]
+    assert seen["path"] == [str(good), str(other)]
+
+
+def test_the_checked_folder_comes_first_even_from_late_on_the_path(tmp_path: Path) -> None:
+    folders = [tmp_path.resolve() / name for name in ("one", "two")]
+    env = {"PATH": os.pathsep.join(map(str, folders))}
+    found = str(folders[1] / "inboxview")
+    session = manager.environment(env, tmp_path, ["a@b.example"], tmp_path, found)
+    assert session["PATH"] == os.pathsep.join(map(str, reversed(folders)))
+
+
 def test_nothing_is_written_to_the_mailbox(run: Run, tmp_path: Path) -> None:
     folder = tmp_path.resolve() / "post" / "mail"
     before = sorted(p.name for p in folder.iterdir())

@@ -61,6 +61,8 @@ sets it for its session, so that the session keeps to one mailbox.
   sends mail a second time, to the Claude that answers it.
 - Those calls and that session get none of the API keys, other providers, gateways or telemetry
   settings in your environment. Settings managed by an organisation still apply.
+- `HTTPS_PROXY` and extra certificates are kept, so a TLS-inspecting proxy can read what goes to Claude.
+- In `manager`, Claude Code may run read-only shell commands unasked inside its folder.
 
 ## What Claude Code keeps
 
@@ -119,6 +121,7 @@ the set has been looked at since. It says little about your own mail.
 
 - The rules know English request phrases and plain-text bodies. HTML and attachments are not read,
   by the rules or by Claude. Long messages and conversations are cut before Claude sees them.
+- Quotes are whitespace-normalized: line breaks and runs of spaces are shown as one space.
 - A quote proves that words are in a message, not what they mean. Claude can quote correctly and
   still be wrong.
 - From and Date headers are claims. The `suspicious` flag checks only lookalikes of your own

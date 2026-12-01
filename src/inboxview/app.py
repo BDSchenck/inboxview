@@ -51,6 +51,7 @@ def build_snapshot(
         action=action,
         # A skipped file may be a message of any conversation, so for the state it is a gap too.
         incomplete=read.incomplete or read.skipped > 0,
+        gaps=read.skipped + read.incomplete,
         expected=before,
         drafted=drafted,
     )

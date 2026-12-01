@@ -23,7 +23,7 @@ from inboxview.model import (
     Span,
     Today,
 )
-from inboxview.render import format_age, render_explanation, render_snapshot
+from inboxview.render import format_age, list_lines, render_explanation, render_snapshot
 
 NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 
@@ -386,3 +386,24 @@ def test_the_winning_subject_outranks_another_persons_body_question() -> None:
     assert "because Alice Moreau asks" in explain(asked)
     head, *under = section(only(asked), "NEEDS YOU")
     assert "Alice Moreau" in head and not any(line.startswith("  ?") for line in under)
+
+
+@pytest.mark.parametrize("kind", ["decide", "reply", "fyi"])
+@pytest.mark.parametrize("reason", ["approval", "answered", "informational"])
+def test_claudes_quote_is_not_said_to_be_the_askers(kind: Kind, reason: str) -> None:
+    asked = message("Alice Moreau", "Proof", "Sam, see below.", 3 * H)
+    owed = message("Sam Reyes", "Re: Proof", "I still owe Alice a decision.", H)
+    shown = entry("a", kind, reason, owed, "I still owe Alice a decision.", asked, actor="claude")
+    baseline = replace(shown.decision, actor="rules", kind="fyi", reason="informational")
+    text = explain(replace(shown, baseline=baseline), 200)
+    # The rules' own view comes after who decided.
+    head = text.partition("Decided by")[0]
+    assert f"{kind}, because Claude judged it so (" in head and "quoting Sam Reyes." in head
+    assert "asks" not in head and "request" not in head
+
+
+def test_explain_says_that_quotes_are_normalized_and_nothing_else_does() -> None:
+    said = "line breaks and spacing normalized"
+    assert f"EVIDENCE ({said})" in explain(ENTRIES[0], 80)
+    assert said not in "\n".join(screen(SNAPSHOT))
+    assert said not in "\n".join(list_lines(SNAPSHOT))

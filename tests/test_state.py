@@ -170,6 +170,37 @@ def test_a_call_on_one_part_never_clears_a_question_in_another(box: Box) -> None
     assert decided(result)[:2] == ("reply", "rules") and len(result[3]) == 1
 
 
+def copy(id: str, body: str = ASK) -> Message:
+    """One of several files with the same content."""
+    return replace(msg(id, body), mid="h-copy")
+
+
+def test_a_call_does_not_come_to_cover_by_joining_what_was_missing(box: Box) -> None:
+    box.run((msg("m1", TELL), msg("m2", TELL)), (msg("m3", TELL),))
+    box.run((msg("m1", TELL),), (msg("m3", TELL),), action=("done", "b"))
+    joined = box.run((msg("m1", TELL), msg("m2", TELL), msg("m3", TELL)))
+    assert len(joined[0]) == 1 and decided(joined)[1] == "rules"
+
+
+def test_an_undecided_copy_takes_no_call_along_when_its_conversation_is_joined(box: Box) -> None:
+    box.run((msg("m1", TELL),), (msg("m2", TELL), copy("x1", TELL)), (copy("y1", TELL),))
+    done = box.run((msg("m1", TELL),), (msg("m2", TELL), copy("x1", TELL)), action=("done", "b"))
+    assert decided(done, 1)[1] == "user"
+    box.run((msg("m1", TELL),), (msg("m2", TELL), copy("x1", TELL)), (copy("y1", TELL),))
+    joined = box.run((msg("m1", TELL), msg("m2", TELL)), (copy("x2", TELL),))
+    assert [e.decision.actor for e in joined[0]] == ["rules"]
+
+
+def test_undecided_copies_join_no_conversations(box: Box) -> None:
+    groups = [(msg("m1", TELL),), (msg("m2"),), (copy("x1"),), (copy("y1"),)]
+    box.run(*groups)
+    groups = [(msg("m1", TELL), copy("z1")), (msg("m2"), copy("z2"))]
+    assert letters(box.run(*groups)) == {"m1": "a", "z1": "a", "m2": "b", "z2": "b"}
+    for letter in "cd":
+        with pytest.raises(UnknownLetterError):
+            box.run(*groups, action=("done", letter))
+
+
 # done and show
 
 
@@ -368,6 +399,64 @@ def test_a_failed_backend_leaves_the_rules_answer_and_is_tried_again(
     assert decided(box.run((msg("m1", TELL),), backend=backend))[:2] == ("decide", "claude")
 
 
+# Judgements while part of a conversation is away
+
+BOTH = (msg("m1", TELL), msg("m2", TELL))
+ONE = BOTH[:1]
+
+
+def test_a_judgement_returns_with_the_message_that_could_not_be_read(box: Box) -> None:
+    complete = box.run(BOTH, backend=Proposer("decide"))
+    partial = box.run(ONE, incomplete=True)
+    assert decided(partial) == ("fyi", "rules", "informational")
+    box.run(ONE, incomplete=True)
+    back = box.run(BOTH)
+    assert back[0] == complete[0] and decided(back)[1] == "claude"
+    assert [(a.actor, a.kind) for a in back[1]] == [
+        ("claude", "decide"),
+        ("rules", "fyi"),
+        ("claude", "decide"),
+    ]
+    assert back[2].judged == partial[2].judged
+
+
+def test_a_judgement_returns_with_a_message_missing_from_the_listing(box: Box) -> None:
+    complete = box.run(BOTH, backend=Proposer("decide"))
+    box.run(ONE)
+    assert box.run(BOTH)[0] == complete[0]
+
+
+def test_an_answer_about_the_part_does_not_replace_the_one_about_the_whole(box: Box) -> None:
+    complete = box.run(BOTH, backend=Proposer("decide"))
+    part = box.run(ONE, backend=Proposer("reply"), incomplete=True)
+    assert decided(part)[0] == "reply"
+    assert box.run(BOTH)[0] == complete[0]
+    again = box.run(ONE, incomplete=True)
+    assert decided(again)[1] == "rules"  # every message was there, so only its answer was left
+
+
+def test_a_judgement_after_a_deletion_is_kept_through_a_partial_read_too(box: Box) -> None:
+    box.run((*BOTH, msg("m3", TELL)), backend=Proposer("decide"))
+    rest = box.run(BOTH, backend=Proposer("reply"))
+    box.run(ONE, incomplete=True)
+    assert box.run(BOTH)[0] == rest[0]
+
+
+def test_a_kept_judgement_is_not_used_for_other_addresses_or_rules(box: Box) -> None:
+    box.run(BOTH, backend=Proposer("decide"))
+    box.run(ONE, incomplete=True)
+    other = box.run(BOTH, own=frozenset({"else@x.example"}))
+    assert decided(other)[1] == "rules"
+
+
+def test_kept_judgements_are_few(box: Box) -> None:
+    group = tuple(msg(f"m{i}", TELL) for i in range(8))
+    for size in range(8, 0, -1):
+        box.run(group[:size], backend=Proposer("decide"), incomplete=True)
+    (thread,) = json.loads(box.file.read_bytes())["threads"].values()
+    assert len(thread["kept"]) == state.MAX_KEPT
+
+
 # The file
 
 
@@ -421,6 +510,9 @@ def damage(tree: dict[str, Any], path: str, value: Any) -> None:
         ("threads/c1/override", {"action": "done", "at": "2026-01-15T16:00:00.000"}),
         ("threads/c1/cache/baseline/kind", "urgent"),
         ("threads/c1/cache/baseline/protected", 1),
+        ("threads/c1/absent", {"m9": "no"}),
+        ("threads/c1/kept", [1]),
+        ("gaps", -1),
     ],
 )
 def test_inconsistent_state_is_refused_and_left_as_it_was(box: Box, path: str, value: Any) -> None:

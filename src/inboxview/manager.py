@@ -83,7 +83,7 @@ def claude_command(claude: str, brief: Path, settings: Path) -> list[str]:
 
 
 def environment(
-    env: Mapping[str, str], mailbox: Path, me: Sequence[str], state: Path
+    env: Mapping[str, str], mailbox: Path, me: Sequence[str], state: Path, program: str
 ) -> dict[str, str]:
     """What the session has, and so every command that it runs.
 
@@ -91,7 +91,9 @@ def environment(
     telemetry, so mail goes to Claude under the owner's own sign-in and nowhere else. What that
     sign-in needs is kept: the home folder, CLAUDE_CONFIG_DIR, and CLAUDE_CODE_OAUTH_TOKEN where
     that is how they signed in. Without it Claude Code could not start on their account. The rest
-    of the environment stays for PATH, the locale and the terminal. Ours is added last.
+    of the environment stays for the locale and the terminal. PATH starts with the folder of
+    ``program``, the inboxview that was checked, so the session finds that one from wherever it is.
+    Ours is added last.
     """
     ours = {
         "INBOXVIEW_MAILBOX": str(mailbox),
@@ -99,21 +101,30 @@ def environment(
         "INBOXVIEW_STATE_DIR": str(state),
         "INBOXVIEW_LOCKED": "1",
     }
-    return {**child_env(env), **ISOLATED, **ours}
+    if os.name == "nt":
+        # Or cmd.exe looks in the folder it is in before it looks at PATH.
+        ours["NoDefaultCurrentDirectoryInExePath"] = "1"
+    first = os.path.dirname(program)
+    path = [first, *(str(folder) for folder in _folders(env) if str(folder) != first)]
+    return {**child_env(env), **ISOLATED, **ours, "PATH": os.pathsep.join(path)}
 
 
 def find_program(name: str, env: Mapping[str, str]) -> str | None:
     """An absolute path from PATH, by the rule find_claude has: never the current folder's."""
     windows = os.name == "nt"
     names = [name + x for x in (".com", ".exe", ".bat", ".cmd")] if windows else [name]
-    for entry in env.get("PATH", "").split(os.pathsep):
-        folder = Path(entry.strip('"') if windows else entry)
-        if not folder.is_absolute() or _is_current(folder):
-            continue
+    for folder in _folders(env):
         for path in (str(folder / each) for each in names):
             if os.path.isfile(path) and os.access(path, os.X_OK):
                 return path
     return None
+
+
+def _folders(env: Mapping[str, str]) -> list[Path]:
+    """The entries of PATH that name one folder wherever they are used, and not the current one."""
+    entries = env.get("PATH", "").split(os.pathsep)
+    folders = [Path(entry.strip('"') if os.name == "nt" else entry) for entry in entries]
+    return [folder for folder in folders if folder.is_absolute() and not _is_current(folder)]
 
 
 def _is_current(folder: Path) -> bool:
@@ -169,12 +180,13 @@ def launch(
         return _fail(
             "the claude command is not on PATH; Claude Code has to be installed", UNAVAILABLE
         )
-    if find_program("inboxview", env) is None:
+    inboxview = find_program("inboxview", env)
+    if inboxview is None:
         return _fail(
             "the inboxview command is not on PATH, where the session looks for it", UNAVAILABLE
         )
     # Before anything is opened: if the environment cannot be stripped, nothing starts.
-    session = environment(env, mailbox, me, state)
+    session = environment(env, mailbox, me, state, inboxview)
     with (
         as_file(files("inboxview") / "INBOXMANAGER.md") as brief,
         _folder("inboxmanager-") as empty,

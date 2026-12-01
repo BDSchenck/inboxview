@@ -227,12 +227,17 @@ def record(output_dir: Path) -> tuple[Path, Path]:
     still = times.index(SNAPSHOT_TIME)
     frames = render_frames(times)
     animated = _sized(combine(frames, durations, still))
-    if len(animated.encode("utf-8")) > MAX_DEMO_BYTES:
-        raise SystemExit(f"demo.svg would be over {MAX_DEMO_BYTES} bytes; nothing was written")
+    screenshot = _sized(frames[still])
+    for name, text, budget in (
+        ("demo.svg", animated, MAX_DEMO_BYTES),
+        ("screenshot.svg", screenshot, MAX_SCREENSHOT_BYTES),
+    ):
+        if len(text.encode("utf-8")) > budget:
+            raise SystemExit(f"{name} would be over {budget} bytes; nothing was written")
     output_dir.mkdir(parents=True, exist_ok=True)
     demo_path, still_path = output_dir / "demo.svg", output_dir / "screenshot.svg"
     demo_path.write_text(animated, encoding="utf-8", newline="\n")
-    still_path.write_text(_sized(frames[still]), encoding="utf-8", newline="\n")
+    still_path.write_text(screenshot, encoding="utf-8", newline="\n")
     return demo_path, still_path
 
 
