@@ -14,11 +14,13 @@ from inboxview import cli
 from inboxview.ask import (
     ASK_SCHEMA,
     ASK_SYSTEM,
+    FUNCTION_WORDS,
     MAX_QUESTION,
     REFUSAL,
     TOP,
     UNCHECKED,
     UNKNOWN,
+    NoSearchableWords,
     QuestionTooLong,
     answer,
     retrieve,
@@ -62,6 +64,11 @@ def msg(id: str, body: str, subject: str = "Notes", sender: str = "Nadia Osei") 
 
 def conv(*messages: Message) -> Conversation:
     return Conversation(messages[0].id, "a", messages[0].id, messages)
+
+
+def others(count: int) -> list[Conversation]:
+    """Conversations about something that no question here asks about."""
+    return [replace(conv(msg(f"o{i}", "Lunch on Friday?")), letter=f"z{i}") for i in range(count)]
 
 
 class Model:
@@ -126,7 +133,7 @@ def test_unsupported_claims_are_dropped_and_the_rest_stay() -> None:
 def test_claims_that_fail_their_check_are_not_called_an_absence(bad: Any) -> None:
     result = answer(QUESTION, BOX, Model(bad))
     assert (result.claims, result.refused, result.reason) == ((), True, UNCHECKED)
-    assert not result.settled and result.look_at == ("a", "a")
+    assert not result.settled and result.look_at == ("a",)
 
 
 def test_no_claims_is_a_refusal() -> None:
@@ -202,7 +209,7 @@ def test_a_message_that_was_not_retrieved_cannot_be_cited() -> None:
 def test_when_no_words_are_shared_the_model_is_not_asked() -> None:
     model = Model(claim())
     assert answer("Zebras?", BOX, model).reason == REFUSAL
-    assert answer("", BOX, model).refused and answer("?!", [], model).refused
+    assert answer("Zebras?", [], model).reason == REFUSAL
     assert model.calls == []
 
 
@@ -270,7 +277,7 @@ def test_the_schema_allows_every_id_the_prompt_shows_at_the_most_there_can_be() 
         conv(*(msg(f"c{c}-{n}", f"The varnish {c}-{n} came.") for n in range(20))) for c in range(9)
     ]
     model = Model(claim("The varnish 5-19 came.", "m72", "It came."))
-    result = answer("varnish", boxes, model)
+    result = answer("varnish", [*boxes, *others(9)], model)
     ((_, schema, prompt),) = model.calls
     item = json.loads(schema)["properties"]["claims"]["items"]
     shown = [m["id"] for c in json.loads(prompt)["conversations"] for m in c["messages"]]
@@ -281,13 +288,13 @@ def test_the_schema_allows_every_id_the_prompt_shows_at_the_most_there_can_be() 
 def test_at_most_six_conversations_are_shown() -> None:
     many = [conv(msg(f"c{i}", f"varnish {i}")) for i in range(20)]
     model = Model()
-    answer("varnish", many, model)
+    answer("varnish", [*many, *others(20)], model)
     assert TOP == 6 and len(json.loads(model.calls[0][2])["conversations"]) == 6
 
 
 def test_retrieval_is_the_same_every_time() -> None:
     many = [conv(msg(f"c{i}", "varnish came")) for i in range(9)]
-    assert ids("varnish", *many) == [f"c{i}" for i in range(6)]
+    assert ids("varnish", *many, *others(9)) == [f"c{i}" for i in range(6)]
 
 
 # What a refusal may say
@@ -309,13 +316,27 @@ def test_a_message_left_out_of_a_long_conversation_is_not_called_absent() -> Non
 def test_matching_conversations_past_the_limit_are_named() -> None:
     letters = "abcdefgh"
     many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in letters[: TOP + 2]]
-    assert refusal("varnish", *many) == (UNKNOWN, ("other matching conversations: g, h",))
-    assert refusal("varnish", *many[:TOP]) == (REFUSAL, ())
+    more = others(len(many))
+    assert refusal("varnish", *many, *more) == (UNKNOWN, ("other matching conversations: g, h",))
+    assert refusal("varnish", *many[:TOP], *more) == (REFUSAL, ())
+
+
+@pytest.mark.parametrize(
+    ("left", "listed"),
+    [
+        (8, "m6, m7, m8, m9, m10, m11, m12, m13"),
+        (9, "m6, m7, m8, m9, m10, m11, m12, m13, and 1 more"),
+        (20, "m6, m7, m8, m9, m10, m11, m12, m13, and 12 more"),
+    ],
+)
+def test_at_most_eight_letters_are_listed(left: int, listed: str) -> None:
+    found = refusal("mast", *masts(TOP + left), *others(TOP + left))
+    assert found == (UNKNOWN, (f"other matching conversations: {listed}",))
 
 
 def test_conversations_that_do_not_match_were_covered() -> None:
-    others = [conv(msg(f"c{i}", "garage van")) for i in range(TOP + 2)]
-    assert refusal("varnish", conv(msg("a", "varnish")), *others) == (REFUSAL, ())
+    rest = [conv(msg(f"c{i}", "garage van")) for i in range(TOP + 2)]
+    assert refusal("varnish", conv(msg("a", "varnish")), *rest) == (REFUSAL, ())
 
 
 def test_a_message_too_long_to_show_whole_is_not_called_examined() -> None:
@@ -352,7 +373,7 @@ def test_a_long_header_where_nothing_matched_costs_no_absence() -> None:
 def test_cuts_are_named_only_for_conversations_that_were_shown() -> None:
     many = [replace(conv(msg(f"c{x}", "varnish came")), letter=x) for x in "abcdef"]
     last = replace(conv(msg("cg", "varnish came", subject="van " * MAX_HEADER)), letter="g")
-    found = refusal("varnish", *many, last)
+    found = refusal("varnish", *many, last, *others(7))
     assert found == (UNKNOWN, ("other matching conversations: g",))
 
 
@@ -360,6 +381,162 @@ def test_cuts_are_named_only_for_conversations_that_were_shown() -> None:
 def test_mail_that_was_not_read_is_not_called_absent(question: str) -> None:
     found = refusal(question, conv(msg("a", "varnish")), unread=("files: 1",))
     assert found == (UNKNOWN, ("files: 1",))
+
+
+# Which words of a question count
+
+CHATTER = "What is this? How did it go, and was the one for you there with that?"
+
+
+def harbour(count: int = 12) -> list[Conversation]:
+    """Mail to and about Maren, full of function words, in which one conversation is about a mast."""
+    boxes = []
+    for i in range(count):
+        about = msg(f"h{i}", f"Dear Maren, {CHATTER}", subject=f"Harbour {i}")
+        to = replace(about, to_header="Maren Holt <maren@quay.example>")
+        boxes.append(replace(conv(to), letter=chr(ord("a") + i)))
+    return [*boxes, replace(conv(msg("mast", "The mast was painted.")), letter="y")]
+
+
+def masts(count: int) -> list[Conversation]:
+    return [replace(conv(msg(f"m{i}", "A mast.")), letter=f"m{i}") for i in range(count)]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is the colour of the mast?",
+        "How did they do it, and who was the mast for?",
+        "Why wasn't the mast there?",
+        "What’s Maren’s harbour plan for the mast?",
+    ],
+)
+def test_a_real_negative_is_reachable_and_takes_one_call(question: str) -> None:
+    model = Model()
+    result = answer(question, harbour(), model)
+    assert (result.reason, result.unexamined, result.look_at) == (REFUSAL, (), ())
+    ((_, _, prompt),) = model.calls
+    (shown,) = json.loads(prompt)["conversations"]
+    assert "mast" in shown["messages"][0]["wrote"]
+
+
+def test_a_relevant_seventh_conversation_still_leaves_it_open() -> None:
+    model = Model()
+    result = answer("What is the colour of the mast?", [*masts(TOP), *harbour()], model)
+    assert (result.reason, len(model.calls)) == (UNKNOWN, 1)
+    (left,) = result.unexamined
+    assert left.startswith("other matching conversations: ") and "," not in left
+
+
+def test_what_is_left_out_is_what_retrieval_would_have_shown_next() -> None:
+    boxes = [*masts(8), *harbour()]
+    question = "Maren, what is the colour of the mast in the harbour?"
+    shown = {c.letter for c in retrieve(question, boxes)}
+    (left,) = answer(question, boxes, Model()).unexamined
+    rest = set(left.partition(": ")[2].split(", "))
+    assert shown | rest == {c.letter for c in masts(8)} | {"y"} and not shown & rest
+
+
+def test_a_synonym_is_not_found_and_the_model_is_not_asked() -> None:
+    model = Model()
+    assert answer("Which spar did they varnish?", harbour(), model).reason == REFUSAL
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(("boxes", "matches"), [(7, TOP), (8, 0)])
+def test_a_word_in_most_conversations_counts_only_when_there_are_few(
+    boxes: int, matches: int
+) -> None:
+    many = [conv(msg(f"c{i}", "ledger")) for i in range(boxes)]
+    assert len(retrieve("ledger zebras", many)) == matches
+
+
+@pytest.mark.parametrize(("having", "matches"), [(4, 4), (5, 0)])
+def test_half_of_the_conversations_is_not_yet_most(having: int, matches: int) -> None:
+    many = [conv(msg(f"c{i}", "ledger")) for i in range(having)]
+    assert len(retrieve("ledger zebras", [*many, *others(8 - having)])) == matches
+
+
+def test_a_frequent_word_still_ranks_what_another_word_matched() -> None:
+    boxes = [conv(msg(f"c{i}", "ledger")) for i in range(9)]
+    both = conv(msg("both", "ledger mast"))
+    assert ids("ledger mast", conv(msg("one", "quay mast")), *boxes, both) == ["both", "one"]
+
+
+@pytest.mark.parametrize("header", ["to_header", "cc_header"])
+def test_a_name_in_every_address_line_hides_nothing(header: str) -> None:
+    named: dict[str, Any] = {header: "Maren <maren@quay.example>"}
+    boxes = [conv(replace(msg(f"c{i}", "Hello."), **named)) for i in range(9)]
+    assert answer("Did Maren sell the mast?", boxes, Model()).reason == REFUSAL
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["", "?!", "What is it?", "Who was that for?", "Why didn't they?", "Maren, harbour?"],
+)
+def test_a_question_without_searchable_words_is_not_answered(
+    question: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = Model()
+    with pytest.raises(NoSearchableWords) as stop:
+        answer(question, harbour(), model)
+    assert (stop.value.code, model.calls) == (2, [])
+    assert "the question has no searchable words" in capsys.readouterr().err
+
+
+def test_a_name_only_in_every_address_line_is_not_a_searchable_word() -> None:
+    to = [replace(msg(f"c{i}", "Hi."), to_header="Maren <m@quay.example>") for i in range(8)]
+    with pytest.raises(NoSearchableWords):
+        answer("Who is Maren?", [conv(m) for m in to], Model())
+
+
+def test_the_end_of_a_possessive_is_not_a_word() -> None:
+    size = conv(msg("size", "Gloves in size S."))
+    assert ids("mast's", size, conv(msg("mast", "The mast."))) == ["mast"]
+
+
+@pytest.mark.parametrize("question", ["Was the café opened?", "Was the CAFE opened?"])
+@pytest.mark.parametrize("body", ["Our café.", "Our café.", "Our CAFÉ.", "Our cafe."])
+def test_accents_and_case_make_no_difference(question: str, body: str) -> None:
+    boxes = [conv(msg("a", body)), *others(1)]
+    assert ids(question, *boxes) == ["a"]
+    assert ids(question.replace("é", "é"), *boxes) == ["a"]
+
+
+def test_an_accent_inside_a_word_does_not_split_it() -> None:
+    assert ids("résumé?", conv(msg("a", "the résumé"))) == ["a"]
+    assert ids("résumé?", conv(msg("a", "the resume"))) == ["a"]
+
+
+@pytest.mark.parametrize(
+    ("question", "found"),
+    [
+        ("Has IT called?", ["it"]),
+        ("What does Will want?", ["will"]),
+        ("What Will Happen Next?", []),
+        ("Will there be zebras?", []),
+        ("Is it there? Will it stay?", []),
+    ],
+)
+def test_a_function_word_that_is_a_name_counts(question: str, found: list[str]) -> None:
+    boxes = [conv(msg("it", "It came.")), conv(msg("will", "Ask Will.")), *others(2)]
+    assert ids(question, *boxes) == found
+
+
+def test_the_readme_lists_the_outcomes_and_the_words_that_are_not_searched() -> None:
+    text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    readme = " ".join(text.split())
+    assert "two refusals" not in readme
+    assert REFUSAL in readme and UNKNOWN in readme and UNCHECKED in readme
+    assert "exit code 0" in readme and "exit code 3" in readme and "exit code 2" in readme
+    assert "a negative means that no message with those words answered it" in readme
+    listed = readme.partition("Not searched for: ")[2].partition(".")[0]
+    assert sorted(listed.split()) == sorted(FUNCTION_WORDS)
+
+
+def test_the_function_words_are_spelt_as_words_are_compared() -> None:
+    assert FUNCTION_WORDS.isdisjoint({"may", "march", "down", "off"})
+    assert all(word.isalpha() and word == word.casefold() for word in FUNCTION_WORDS)
 
 
 # The command line
@@ -445,6 +622,12 @@ def test_what_could_not_be_checked_exits_3_and_names_the_letters(
 def test_a_question_too_long_is_said_to_be(ask: Any) -> None:
     code, out, err = ask(NOTHING, "x" * 1001)
     assert (code, out) == (1, "") and "1001 characters and the most is 1000" in err
+
+
+def test_a_question_without_searchable_words_exits_2_and_says_so(ask: Any) -> None:
+    code, out, err = ask(AssertionError("asked"), "What is it?")
+    assert (code, out) == (2, "")
+    assert err.startswith("inboxview: the question has no searchable words")
 
 
 HTML = b"From: a@b.example\nContent-Type: text/html\n\n<b>x</b>"

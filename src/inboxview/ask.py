@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -28,10 +30,30 @@ from inboxview.claude import (
 from inboxview.model import BackendError, Conversation, Message, normalize_text
 
 TOP = 6
+LISTED = 8  # letters in one line of what was not examined
 MAX_CLAIMS, MAX_CLAIM, MAX_QUESTION = 8, 400, 1_000
 REFUSAL = "not in this mailbox"
 UNKNOWN = "could not be established from the messages examined"
 UNCHECKED = "an answer may be there, but it could not be checked"
+
+FEW = 8  # with fewer conversations than this, being in most of them says nothing about a word
+# Words that hold an English question together and are in most mail whatever it is about. "May" is
+# left out because it is a month. A word that could be the subject of a question does not belong.
+FUNCTION_WORDS = frozenset(
+    "what which who whom whose when where why how "
+    "a an the this that these those there here "
+    "am is are was were be been being do does did have has had "
+    "can could will would shall should must "
+    "i me my we us our you your he him his she her they them their it its "
+    "in on at by to from of for with about into "
+    "and or but if than then so because as not no any some many much".split()
+)
+_CONTRACTED = frozenset(
+    "don't doesn't didn't isn't aren't wasn't weren't haven't hasn't hadn't can't couldn't won't "
+    "wouldn't shouldn't".split()
+)
+_WORD = re.compile(r"\w+(?:'\w+)*")
+_CLITIC = re.compile(r"'(?:s|re|ve|ll|d|m)$", re.IGNORECASE)
 
 AskModel = Callable[[str, str, str], dict[str, Any]]
 
@@ -76,30 +98,84 @@ class QuestionTooLong(ValueError):
     """What was asked would not be shown to the model in full."""
 
 
+class NoSearchableWords(SystemExit):
+    """Nothing in what was asked can tell one conversation from another. Like argparse's, exit 2."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(2)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def _plain(text: str) -> str:
+    """Without accents, however they are encoded."""
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", text) if unicodedata.category(c) != "Mn"
+    )
+
+
+def _fold(text: str) -> str:
+    return _plain(text).casefold()
+
+
 def _words(text: str) -> list[str]:
-    return re.findall(r"\w+", text.casefold())
+    return re.findall(r"\w+", _fold(text))
+
+
+def _terms(question: str) -> list[str]:
+    """The question's content words, which are the only ones a conversation can match through.
+
+    A function word that starts with a capital where none is due (IT, US, Will) is a name and stays.
+    """
+    given = [*_WORD.finditer(_plain(question).replace("’", "'"))]
+    titled = all(m[0][0].isupper() for m in given if len(m[0]) > 1)
+    terms: set[str] = set()
+    for m in given:
+        word = _CLITIC.sub("", m[0])
+        first = m.string[: m.start()].rstrip()[-1:] in ("", ".", "?", "!", ":")
+        name = len(word) > 1 and word[0].isupper() and (word.isupper() or not first)
+        if (titled or not name) and (_fold(word) in FUNCTION_WORDS or _fold(m[0]) in _CONTRACTED):
+            continue
+        terms.update(_words(word))
+    return sorted(terms)
+
+
+def _frequent(terms: Sequence[str], docs: Sequence[Counter[str]]) -> set[str]:
+    """The terms in more than half of the conversations, if there are enough to tell."""
+    if len(docs) < FEW:
+        return set()
+    return {t for t in terms if sum(t in d for d in docs) * 2 > len(docs)}
+
+
+def _docs(
+    conversations: Sequence[Conversation], words: Callable[[Message], list[str]]
+) -> list[Counter[str]]:
+    return [Counter(w for m in c.messages for w in words(m)) for c in conversations]
 
 
 def retrieve(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
     """The best few of the conversations that share the question's words."""
-    return _matching(question, conversations)[:TOP]
+    return _matching(_terms(question), conversations)[:TOP]
 
 
-def _matching(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Every conversation that shares the question's words, best first, by BM25."""
-    docs = [Counter(w for m in c.messages for w in _searched(m)) for c in conversations]
+def _matching(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
+    """Every conversation that a term picks out, best first, by BM25 over all the terms."""
+    docs = _docs(conversations, _searched)
+    frequent = _frequent(terms, docs)
     average = sum(d.total() for d in docs) / len(docs) if docs else 0
-    wanted = sorted(set(_words(question)))
-    known = {word: sum(word in doc for doc in docs) for word in wanted}
+    known = {term: sum(term in doc for doc in docs) for term in terms}
     ranked = []
     for index, doc in enumerate(docs):
+        if not any(t in doc and t not in frequent for t in terms):
+            continue
         value = 0.0
-        for word in (w for w in wanted if w in doc):
-            rarity = math.log(1 + (len(docs) - known[word] + 0.5) / (known[word] + 0.5))
+        for term in (t for t in terms if t in doc):
+            rarity = math.log(1 + (len(docs) - known[term] + 0.5) / (known[term] + 0.5))
             length = 1.2 * (0.25 + 0.75 * doc.total() / average)
-            value += rarity * doc[word] * 2.2 / (doc[word] + length)
-        if value > 0:
-            ranked.append((-value, index))
+            value += rarity * doc[term] * 2.2 / (doc[term] + length)
+        ranked.append((-value, index))
     return [conversations[index] for _, index in sorted(ranked)]
 
 
@@ -117,9 +193,16 @@ def answer(
         raise QuestionTooLong(
             f"the question has {len(question)} characters and the most is {MAX_QUESTION}; shorten it"
         )
-    matching = _matching(question, conversations)
+    terms = _terms(question)
+    if not _telling(terms, conversations):
+        message = (
+            "the question has no searchable words, only ones found almost everywhere; add others"
+        )
+        print(f"inboxview: {message}", file=sys.stderr)
+        raise NoSearchableWords(message)
+    matching = _matching(terms, conversations)
     found = matching[:TOP]
-    hidden = _unsearched(question, conversations)
+    hidden = _unsearched(terms, conversations)
     if not found:
         return _refusal(unread, hidden)
     ids: dict[str, Message] = {}
@@ -153,11 +236,21 @@ def _refusal(unexamined: Sequence[str], look_at: Sequence[Conversation] = ()) ->
     return Answer((), True, UNKNOWN if unexamined else REFUSAL, tuple(unexamined))
 
 
-def _unsearched(question: str, conversations: Sequence[Conversation]) -> list[Conversation]:
-    """Conversations with a word of the question that is only in what retrieval does not search."""
-    searched = {w for c in conversations for m in c.messages for w in _searched(m)}
-    wanted = set(_words(question)) - searched
-    return [c for c in conversations if any(wanted & set(_rest(m)) for m in c.messages)]
+def _unsearched(terms: Sequence[str], conversations: Sequence[Conversation]) -> list[Conversation]:
+    """Conversations with a term that is only in what retrieval does not search."""
+    searched = {w for doc in _docs(conversations, _searched) for w in doc}
+    rest = _docs(conversations, _rest)
+    wanted = set(terms) - searched - _frequent(terms, rest)
+    return [c for c, d in zip(conversations, rest, strict=True) if any(w in d for w in wanted)]
+
+
+def _telling(terms: Sequence[str], conversations: Sequence[Conversation]) -> bool:
+    """Whether some term can tell conversations apart, or is in none of them."""
+    docs = _docs(conversations, _searched)
+    searched = {w for doc in docs for w in doc}
+    elsewhere = [t for t in terms if t not in searched]
+    useless = _frequent(terms, docs) | _frequent(elsewhere, _docs(conversations, _rest))
+    return any(t not in useless for t in terms)
 
 
 def _searched(message: Message) -> list[str]:
@@ -202,7 +295,12 @@ def _left_out(matching: list[Conversation], found: list[Conversation]) -> list[s
         ("the end of long headers in", list(dict.fromkeys(headers))),
         ("the end of long quoted history in", list(dict.fromkeys(history))),
     )
-    return [f"{what}: {', '.join(letters)}" for what, letters in named if letters]
+    return [f"{what}: {_listed(letters)}" for what, letters in named if letters]
+
+
+def _listed(letters: Sequence[str]) -> str:
+    over = len(letters) - LISTED
+    return ", ".join(letters[:LISTED]) + (f", and {over} more" if over > 0 else "")
 
 
 def _claim(item: Any, ids: dict[str, Message]) -> Claim | None:

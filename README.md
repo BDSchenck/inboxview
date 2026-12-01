@@ -51,7 +51,7 @@ sets it for its session, so that the session keeps to one mailbox.
   some of what it quotes, with addresses, subjects and dates. `ask` adds your question, and `eval`
   uses only the synthetic mailbox.
 - `triage` uses the conversations that only the rules have judged, `draft` the one you name, and
-  `ask` the six that best match your words, or none if no word matches.
+  `ask` the six that best match your words, or none if no word that counts matches.
 - `manager` opens Claude Code in this terminal, under your own account. Whatever a command prints in
   that session goes to Anthropic, and so does what you type there. Two commands are allowed in
   advance: `inboxview list`, the letter, who with the address, class, age, subject and suspicious
@@ -86,10 +86,26 @@ command, which it finds on `PATH` but never in the current directory.
   two exceptions: a question put to you directly that you have not answered stays in NEEDS YOU, and a
   `suspicious` mark stays on. Each conversation that Claude cannot judge, because it is missing, slow
   or over its limit or quotes words that are not there, is shown as the rules judged it, with a notice.
-- `ask` prints only claims whose quote is verbatim in a message, or one of
-  two refusals. `not in this mailbox` means everything readable was searched. `could not be
-  established from the messages examined` means something was left out or unread, and lists it.
-  Both are about words: mail that shares none with the question is not shown to Claude.
+- `ask` ends in one of three ways:
+  - Settled, exit code 0: claims, each with a quote that is verbatim in a message; or `not in this
+    mailbox`, when every conversation that matches the question was shown to Claude whole and
+    nothing in it answered.
+  - Not checked, exit code 3: `an answer may be there, but it could not be checked`, with the
+    letters to look at. A quote failed its check, the answer stands where it cannot be quoted, or a
+    word of the question is only in an address or in quoted history.
+  - Not established, exit code 3: `could not be established from the messages examined`. Something
+    was left out or unread, and is named, with at most eight letters to a line.
+- The search behind `ask` is by words, so a negative means that no message with those words answered
+  it. A message that says the same in other words is not found. Accents and case make no difference.
+  Words that hold English together do not count, unless a capital shows one to be a name ("IT",
+  "Will"). In a mailbox of eight or more conversations, neither does a word found in more than half
+  of them: on its own it makes nothing match, so `not in this mailbox` does not speak for mail that
+  shares only such a word with the question. A question with no other words is turned down,
+  exit code 2, and Claude is not asked. Not searched for: what which who whom whose when where why
+  how a an the this that these those there here am is are was were be been being do does did have
+  has had can could will would shall should must i me my we us our you your he him his she her they
+  them their it its in on at by to from of for with about into and or but if than then so because as
+  not no any some many much.
 - `draft` addresses its reply from the headers of the message it answers, stops at a conversation
   marked `suspicious`, and produces text and nothing else. `--body` uses your own words, and `--out` never replaces a file.
 - `--model M` picks the model. `--recordings PATH` adds each answer to a file, quotes from your mail
@@ -104,8 +120,9 @@ command, which it finds on `PATH` but never in the current directory.
 - **ACTIVITY** and **TODAY**: the latest decisions, and counts for the day.
 
 Each conversation keeps its letter. What you mark with `done` or `show` stays where you put it; the
-next message in that conversation has it judged again. Mail that could be posing as something it is not is marked
-`suspicious` (`!` in the narrowest layout) and always listed on its own row.
+next message in that conversation has it judged again. A conversation whose mail shows signs of not
+being genuine carries the mark `suspicious`, or `!` where the layout is narrowest, and is never
+folded into a group: it has its own row.
 
 The layout changes at 100 and 60 columns and needs at least 40. Letters, `done` and `show` are kept in
 your user state directory, or in `INBOXVIEW_STATE_DIR`, with short quotes from your mail.
