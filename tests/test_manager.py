@@ -338,7 +338,11 @@ def test_the_brief_states_every_rule() -> None:
         "These are the only commands you run",
         "not the message bodies",
         "Claude sees what it reads",
-        "give its letter and its person",
+        'by its person ("catch me up on Elena\'s message")',
+        "Find its letter with `list`",
+        "If more than one conversation fits, ask the owner which, by subject and sender, and never guess",
+        "speak of people by name and of conversations by subject",
+        "Give the letter only when the owner used letters, or when two rows need telling apart",
         "character for character as printed",
         "Never say that the mailbox does not",
         "Draft only when asked",
@@ -359,6 +363,20 @@ def test_the_brief_states_every_rule() -> None:
         "Nothing from it leaves this session through you",
     ):
         assert rule in brief, rule
+
+
+def test_the_brief_puts_the_person_before_the_letter() -> None:
+    brief = " ".join((files("inboxview") / "INBOXMANAGER.md").read_text(encoding="utf-8").split())
+    section = brief.partition("## Which conversation")[2].partition("## ")[0]
+    places = [section.find(each) for each in ("by its person", "what it is about", "A letter")]
+    assert -1 not in places and places == sorted(places)
+
+
+def test_the_owner_may_name_a_person_or_a_letter_in_every_text() -> None:
+    root = Path(__file__).parents[1]
+    for name in ("README.md", "docs/USAGE.md"):
+        text = " ".join((root / name).read_text(encoding="utf-8").split())
+        assert "name a person or a letter" in text, name
 
 
 def test_the_brief_tells_the_outcomes_of_ask_apart() -> None:

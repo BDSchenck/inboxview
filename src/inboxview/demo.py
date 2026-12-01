@@ -85,14 +85,14 @@ def _judged(materialize: Callable[[Path], None]) -> Snapshot:
 
 # --------------------------------------------------------------------------- the script
 
-PROMPT_1 = "catch me up on b"
-PROMPT_2 = "tell Lucía yes, v3 is approved"
-PROMPT_3 = "I sent it, b is done. what about p?"
-BODY = "Hi Lucía, yes, proof v3 is approved. Please go ahead and print. Rowan"
-EXPLAIN_B, EXPLAIN_P, EXPLAIN_A = (f"inboxview explain {letter}" for letter in "bpa")
-LUCIA = "lucia@inkwellprint.example"
-DRAFT = f'inboxview draft b --for {LUCIA} --body "{BODY}"'
-DONE = "inboxview done b"
+PROMPT_1 = "catch me up on Elena's message"
+PROMPT_2 = "tell Elena we want the stickers, for 210"
+PROMPT_3 = "I sent it, Elena's is done. what about Greta's message about bank details?"
+BODY = "Hi Elena, we want the stickers, for 210. Rowan"
+LIST, EXPLAIN_F, EXPLAIN_P = "inboxview list", "inboxview explain f", "inboxview explain p"
+ELENA = "elena@cobaltpress.example"
+DRAFT = f'inboxview draft f --for {ELENA} --body "{BODY}"'
+DONE = "inboxview done f"
 
 Outputs = dict[str, str]  # what each command printed
 
@@ -105,38 +105,37 @@ def quoted(outputs: Outputs, command: str, words: str) -> str:
 
 
 def _wants(out: Outputs) -> str:
-    asked = quoted(
-        out,
-        EXPLAIN_B,
-        "I need your sign-off by end of Friday the 16th or the slot goes to another job.",
-    )
-    quoted(out, EXPLAIN_B, f"a draft would go to: {LUCIA}")
+    quoted(out, LIST, f"f  Elena Sorensen <{ELENA}>")
+    subject = quoted(out, EXPLAIN_F, "Sign-off needed: reprint of the 2026 wall planner")
+    asked = quoted(out, EXPLAIN_F, "Which would you like us to do?")
     return (
-        "**b, Lucía Ferrer**, needs a decision from you: sign off the seed packet notebooks.\n\n"
-        f"{asked}\n\n"
-        "The rules decided that, and the mail bears it out. Shall I draft a reply?"
+        f"**Elena Sorensen** needs a decision from you, under {subject}:\n\n{asked}\n\n"
+        "What I read does not hold the options; you have the mail itself. The rules decided that "
+        "this waits on you.\n\nShall I draft a reply with your decision?"
     )
 
 
 def _drafted(out: Outputs) -> str:
+    quoted(out, EXPLAIN_F, f"a draft would go to: {ELENA}")
     whole = "\n".join(f"`{line or ' '}`" for line in out[DRAFT].rstrip().splitlines())
     return (
-        f"The draft for **b, Lucía Ferrer**, in full:\n\n{whole}\n\n"
+        f"The draft for **Elena Sorensen**, `{ELENA}`, in full:\n\n{whole}\n\n"
         "It was not sent: inboxview cannot send mail."
     )
 
 
 def _suspicious(out: Outputs) -> str:
-    quoted(out, DONE, "b is in CLEARED")
+    quoted(out, DONE, "f is in CLEARED")
     quoted(out, EXPLAIN_P, "Greta Holm <greta@tallow-mill.example>")
-    quoted(out, EXPLAIN_A, "Greta Holm <greta@tallowmill.example>")
+    quoted(out, LIST, "Greta Holm <greta@tallowmill.example>")
     asked = quoted(out, EXPLAIN_P, "open and future Tallow Mill invoices into the new account")
     return (
-        "**b, Lucía Ferrer**, is in CLEARED.\n\n"
-        f"**p, Greta Holm, looks suspicious.** It asks you to put {asked}, from "
-        "`greta@tallow-mill.example`. In **a, Greta Holm** writes from `greta@tallowmill.example`.\n\n"
+        "**Elena Sorensen**'s conversation is in CLEARED.\n\n"
+        f"**The message from Greta Holm looks suspicious.** It asks you to put {asked}, from "
+        "`greta@tallow-mill.example`. In her earlier mail, Greta Holm writes from "
+        "`greta@tallowmill.example`.\n\n"
         "The rules did not flag it: they compare senders with your own domains only. I will not "
-        "draft a reply. Ask Greta on a number you already have."
+        "draft a reply. Ask Greta Holm on a number you already have."
     )
 
 
@@ -147,27 +146,32 @@ class Step(NamedTuple):
     reply: Callable[[Outputs], str] | None = None
 
 
-# Claude Code asks the owner before draft and done, as `inboxview manager` starts it; not explain.
+# Claude Code asks the owner before draft and done, as `inboxview manager` starts it; not before
+# list and explain.
 STEPS = (
     Step(1.2, "send", PROMPT_1),
-    Step(1.7, "start", EXPLAIN_B),
-    Step(2.3, "run", EXPLAIN_B),
+    Step(1.5, "start", LIST),
+    Step(2.0, "run", LIST),
+    Step(2.2, "start", EXPLAIN_F),
+    Step(2.7, "run", EXPLAIN_F),
     Step(3.1, "reply", reply=_wants),
     Step(6.9, "send", PROMPT_2),
-    Step(7.4, "ask", DRAFT),
-    Step(8.4, "run", DRAFT),
+    Step(7.1, "start", EXPLAIN_F),
+    Step(7.4, "run", EXPLAIN_F),
+    Step(7.6, "ask", DRAFT),
+    Step(8.5, "run", DRAFT),
     Step(8.9, "reply", reply=_drafted),
     Step(12.2, "send", PROMPT_3),
-    Step(12.6, "ask", DONE),
-    Step(13.3, "run", DONE),
-    Step(13.6, "start", EXPLAIN_P),
-    Step(14.0, "run", EXPLAIN_P),
-    Step(14.2, "start", EXPLAIN_A),
-    Step(14.6, "run", EXPLAIN_A),
+    Step(12.5, "ask", DONE),
+    Step(13.2, "run", DONE),
+    Step(13.4, "start", LIST),
+    Step(13.8, "run", LIST),
+    Step(14.0, "start", EXPLAIN_P),
+    Step(14.5, "run", EXPLAIN_P),
     Step(15.1, "reply", reply=_suspicious),
 )
 # The owner types each prompt into the input box: (start, text, seconds).
-TYPING = ((0.5, PROMPT_1, 0.6), (6.1, PROMPT_2, 0.7), (11.3, PROMPT_3, 0.8))
+TYPING = ((0.5, PROMPT_1, 0.6), (6.1, PROMPT_2, 0.7), (11.0, PROMPT_3, 1.1))
 LOOP_SECONDS = 18.5
 # The screen is still this long before the script's clock starts, and typing begins at 0.5 s.
 START_HOLD = 1.5
@@ -189,7 +193,7 @@ class Session:
     typed: str = ""
     working: bool = False
     elapsed: float = 0.0  # seconds since it started working, for the spinner
-    names: tuple[tuple[str, str], ...] = ()  # people, in their colours in the readout
+    names: tuple[tuple[str, str], ...] = ()  # patterns of people, with their readout colours
 
 
 class DemoWorld:
@@ -293,7 +297,11 @@ class DemoWorld:
         colors = {
             e.conversation.letter: entry_color(e) for e in self.snapshot().entries
         }  # the people the script names, as the readout colours them
-        names = (("Lucía Ferrer", colors["b"]), ("Greta Holm", colors["p"]))
+        names = (
+            ("Elena Sorensen", colors["f"]),
+            ("Greta Holm", colors["p"]),
+            ("Greta Holm(?= writes from)", colors["a"]),  # another address, so another colour
+        )
         return Session(tuple(self.said), typed, working, self.seconds - self._began, names)
 
 
@@ -336,7 +344,7 @@ def _reply(text: str, names: tuple[tuple[str, str], ...], width: int) -> list[Te
             last = match.end()
         styled.append(raw[last:])
         for name, color in names:
-            styled.highlight_regex(rf"(?<!\w){re.escape(name)}(?!\w)", color)
+            styled.highlight_regex(rf"(?<!\w){name}(?!\w)", color)
         for start, end in code:  # last, so a name inside `code` stays blue
             styled.stylize(CODE, start, end)
         for line in styled.wrap(_WRAPPER, max(width - 2, 10)) or [Text("")]:

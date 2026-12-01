@@ -95,14 +95,14 @@ def test_every_command_shown_is_run_as_it_is_written(
     world.advance_to(LOOP_SECONDS)
     shown = [s.text for s in world.said if s.kind == "tool"]
     assert ran == [shlex.split(text)[1:] for text in shown]
-    assert [words[0] for words in ran] == ["explain", "draft", "done", "explain", "explain"]
+    assert [words[0] for words in ran] == "list explain explain draft done list explain".split()
     assert all(s.state == "done" for s in world.said)
 
 
 def test_only_the_reading_commands_run_without_asking_the_owner() -> None:
     asked = {s.text.split()[1] for s in STEPS if s.does == "ask"}
     free = {s.text.split()[1] for s in STEPS if s.does == "start"}
-    assert asked == {"draft", "done"} and free == {"explain"}
+    assert asked == {"draft", "done"} and free == {"list", "explain"}
 
 
 def test_a_reply_quotes_only_what_a_command_printed(world: DemoWorld) -> None:
@@ -115,7 +115,89 @@ def test_a_reply_quotes_only_what_a_command_printed(world: DemoWorld) -> None:
                 quotes += 1
     assert quotes >= 2
     with pytest.raises(ValueError):
-        demo.quoted(world.outputs, demo.EXPLAIN_B, "words nobody wrote")
+        demo.quoted(world.outputs, demo.EXPLAIN_F, "words nobody wrote")
+
+
+STANDS_ALONE = re.compile(r"(?<![\w'’@.-])[^\W\d_]{1,2}(?![\w'’@-]|\.\w)")
+
+
+def letters_as_names(text: str, letters: set[str]) -> list[str]:
+    """The letters of conversations in the text, leaving out "I" and the article "a"."""
+    plain = re.sub(r"[*`]", "", text)
+    found = []
+    for match in STANDS_ALONE.finditer(plain):
+        word = match[0]
+        after = plain[match.end() :]
+        article = word in ("a", "A") and re.match(r"\s+[a-z]", after)
+        pronoun = word == "I" and re.match(r"\s+[a-z]", after)
+        if word.casefold() in letters and not article and not pronoun:
+            found.append(word)
+    return found
+
+
+def test_the_owner_and_the_session_speak_of_people_and_not_of_letters(world: DemoWorld) -> None:
+    letters = {e.conversation.letter for e in world.snapshot().entries}
+    for used in ("catch me up on f", "**b, Lucía**, is", "In **a, Greta", "what about a?", "B is"):
+        assert len(letters_as_names(used, letters)) == 1, used
+    assert not letters_as_names("I sent a reply, Elena's is done. I will", letters)
+    world.advance_to(LOOP_SECONDS)
+    said = [s for s in world.said if s.kind != "tool"]
+    assert [s.kind for s in said] == ["prompt", "reply"] * 3
+    for each in said:
+        assert not letters_as_names(each.text, letters), each.text
+    assert said[0].text == "catch me up on Elena's message"
+    for each, name in zip(said, ["Elena"] * 4 + ["Greta", "Greta Holm"], strict=True):
+        assert name in each.text
+
+
+def test_the_letter_comes_from_list_and_the_address_from_explain(world: DemoWorld) -> None:
+    order = [(s.does, s.text) for s in STEPS if s.does in ("start", "ask")]
+    ask = order.index(("ask", demo.DRAFT))
+    assert order[:2] == [("start", demo.LIST), ("start", demo.EXPLAIN_F)]
+    assert order[ask - 1] == ("start", demo.EXPLAIN_F)
+    world.advance_to(LOOP_SECONDS)
+    rows = world.outputs[demo.LIST].splitlines()
+    assert [row[0] for row in rows if "Elena" in row] == ["f"]
+    greta = [row for row in rows if "Greta Holm" in row]
+    assert sorted(row[0] for row in greta) == ["a", "p"]  # so "Greta's message" needs more words
+    last = world.outputs[demo.EXPLAIN_F].rstrip().splitlines()[-1]
+    words = shlex.split(demo.DRAFT)
+    assert last == f"a draft would go to: {words[words.index('--for') + 1]}"
+    earlier = world.said[-1].text.partition("In her earlier mail, Greta Holm writes from ")[2]
+    (trusted,) = [row for row in greta if row[0] == "a"]
+    assert earlier.startswith("`greta@tallowmill.example`")
+    assert "<greta@tallowmill.example>" in trusted
+
+
+def test_a_reply_stays_whole_on_the_screen_until_the_next_prompt(world: DemoWorld) -> None:
+    for step, following in zip(STEPS, [*STEPS[1:], None], strict=True):
+        if step.does != "reply":
+            continue
+        end = following.at if following is not None else LOOP_SECONDS
+        assert end - step.at >= 3
+        for at in (step.at, end - 0.01):
+            world.advance_to(at)
+            shown = {line[:76].rstrip() for line in frame(world)}
+            reply = demo._reply(world.said[-1].text, (), 76)
+            assert {line.plain.rstrip() for line in reply} <= shown
+
+
+def test_the_people_named_have_their_colours_in_the_readout(world: DemoWorld) -> None:
+    world.advance_to(LOOP_SECONDS)
+    colors = {e.conversation.letter: demo.entry_color(e) for e in world.snapshot().entries}
+    assert colors["a"] != colors["p"]  # two addresses, one name
+    painted = []
+    for said in world.said:
+        if said.kind == "reply":
+            for line in demo._reply(said.text, world.session().names, 400):
+                for found in re.finditer("Elena Sorensen|Greta Holm", line.plain):
+                    over = [s for s in line.spans if s.start <= found.start() < s.end]
+                    style = [str(s.style) for s in over if "#" in str(s.style)]
+                    painted.append((found[0], style[-1]))
+    elena, greta = ("Elena Sorensen", colors["f"]), "Greta Holm"
+    assert [p for p in painted if p == elena] == [p for p in painted if p[0] == "Elena Sorensen"]
+    assert elena in painted
+    assert [c for name, c in painted if name == greta] == [colors[each] for each in "pap"]
 
 
 def test_the_draft_is_shown_whole_and_not_sent(world: DemoWorld) -> None:
@@ -123,13 +205,13 @@ def test_the_draft_is_shown_whole_and_not_sent(world: DemoWorld) -> None:
     said = world.said[-1].text.replace("`", "")
     for line in world.outputs[demo.DRAFT].split("\n"):
         assert line in said
-    assert "To: lucia@inkwellprint.example" in said and "It was not sent" in said
+    assert "To: elena@cobaltpress.example" in said and "It was not sent" in said
     assert world.snapshot().today.drafts == 1
 
 
 def test_done_moves_the_conversation_the_owner_named(world: DemoWorld) -> None:
     def kind() -> str:
-        found = (e for e in world.snapshot().entries if e.conversation.letter == "b")
+        found = (e for e in world.snapshot().entries if e.conversation.letter == "f")
         return next(found).decision.kind
 
     when = next(s.at for s in STEPS if s.does == "run" and s.text == demo.DONE)
@@ -138,7 +220,7 @@ def test_done_moves_the_conversation_the_owner_named(world: DemoWorld) -> None:
     world.advance_to(when)
     assert kind() not in WAITING
     activity = world.snapshot().activity[-1]
-    assert (activity.letter, activity.actor, activity.reason) == ("b", "user", "user_done")
+    assert (activity.letter, activity.actor, activity.reason) == ("f", "user", "user_done")
 
 
 def test_the_suspicious_mail_is_never_drafted_and_the_rules_miss_is_said(world: DemoWorld) -> None:

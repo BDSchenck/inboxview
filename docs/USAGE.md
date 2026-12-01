@@ -40,7 +40,7 @@ sets it for its session, so that the session keeps to one mailbox. `draft` then 
   uses only the synthetic mailbox.
 - `triage` uses the conversations that only the rules have judged, `draft` the one you name, and
   `ask` the eight that best match your words, or none if no word that counts is in any.
-- `manager` opens Claude Code in this terminal, under your own account. Whatever a command prints in
+- `manager` opens Claude Code in this terminal, under your own account. There you can name a person or a letter. Whatever a command prints in
   that session goes to Anthropic, and so does what you type there. Two commands are allowed in
   advance: `inboxview list`, the letter, who with the address, class, age, subject and suspicious
   mark of every conversation, and `inboxview explain LETTER`, the sender, subject and quoted evidence

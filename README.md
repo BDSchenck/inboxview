@@ -9,7 +9,7 @@
 
 Runs on Windows and Linux. Alpha; macOS is untested.
 
-<img src="docs/demo.svg" width="100%" alt="A terminal in two halves. On the left, a scripted session called inboxmanager explains conversation b, asks permission to draft a reply, and warns that conversation p looks suspicious. On the right, the inboxview readout lists who needs you, what was cleared, recent activity and today's counts.">
+<img src="docs/demo.svg" width="100%" alt="A terminal in two halves. On the left, a scripted session called inboxmanager is asked about Elena's message, finds and explains it, asks permission to draft a reply, and warns that Greta's message about bank details looks suspicious. On the right, the inboxview readout lists who needs you, what was cleared, recent activity and today's counts.">
 
 <sub>The Claude Code session is simulated and scripted, the mail is synthetic, and the inboxview output is real. [Still picture](docs/screenshot.svg).</sub>
 
@@ -59,8 +59,8 @@ reply as text. Rules decide unless you ask for Claude.
 
 ## inboxmanager
 
-`inboxview manager` opens a Claude Code session in this terminal, with the readout beside it. You talk
-about conversations by letter. It may run `inboxview list` and `inboxview explain LETTER` without
+`inboxview manager` opens a Claude Code session in this terminal, with the readout beside it. You can
+name a person or a letter, as in "catch me up on Elena's message". It may run `inboxview list` and `inboxview explain LETTER` without
 asking, and Claude Code asks you before any other inboxview command. Claude Code also runs some
 read-only shell commands unasked. inboxmanager is experimental, and has
 not yet been tested by hand in an interactive session.
