@@ -19,9 +19,10 @@ Runs on Windows and Linux. Alpha; macOS is untested.
 |---|---|
 | Always "reply" | 7/25 |
 | Rules | 21/25 |
-| Claude Haiku, with the rules' floor | 21/25 |
+| Claude Haiku, with the rules' floor | 21/25, then 22/25 |
 
-25 synthetic development conversations, one run each. The labels were written by one model and
+25 synthetic development conversations. The rules give the same answer every time; Claude was run twice, and
+both are shown. The labels were written by one model and
 checked by another. The set has been looked at since, so it is not held out. All 3 suspicious cases
 were missed by both. A held-out set exists. It has not been run. `inboxview eval` prints the rules'
 numbers, the intervals and every failure.

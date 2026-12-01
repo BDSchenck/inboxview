@@ -112,7 +112,7 @@ def test_the_results_for_the_rules_are_what_eval_prints() -> None:
     assert "All 3 suspicious cases were missed by both" in results
     for part in (
         "25 synthetic development conversations",
-        "one run each",
+        "Claude was run twice, and both are shown",
         "written by one model and checked by another",
         "looked at since, so it is not held out",
         "A held-out set exists. It has not been run",
