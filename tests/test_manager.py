@@ -268,6 +268,17 @@ def test_a_missing_mailbox_is_a_failure(run: Run, tmp_path: Path, capsys: Any) -
     assert cli.main(argv) == 1 and "not a folder" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", [(), ("list",), ("--watch",), ("manager",)])
+def test_a_file_given_as_the_mailbox_is_explained(
+    command: tuple[str, ...], tmp_path: Path, capsys: Any
+) -> None:
+    export = tmp_path / "export.mbox"
+    export.write_bytes(b"From a@b.example Thu Jan  1 00:00:00 2026\n\nhello\n")
+    argv = [*command, "--mailbox", str(export), "--me", "a@b.example"]
+    assert cli.main(argv) == 1
+    assert ".mbox export, see 'Use it on your own mail' in the README" in capsys.readouterr().err
+
+
 def test_the_readout_opens_in_the_other_half(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(manager, "find_program", lambda name, env: f"/bin/{name}")
     view = manager.view_command("py", Path("m;x"), ["a@b.example"], Path("s"))

@@ -5,7 +5,8 @@
 [![mypy strict](https://img.shields.io/badge/mypy-strict-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-**A terminal readout of who is waiting on you in a folder of mail, with the evidence for every decision.**
+**See who is waiting on you. inboxview reads a folder of email in your terminal, sorts out the
+conversations that need a reply or a decision, and quotes the sentence that made it think so.**
 
 Runs on Windows and Linux. Alpha; macOS is untested.
 
@@ -13,38 +14,72 @@ Runs on Windows and Linux. Alpha; macOS is untested.
 
 <sub>The Claude Code session is simulated and scripted, the mail is synthetic, and the inboxview output is real. [Still picture](docs/screenshot.svg).</sub>
 
-## Results
+## Install
 
-| | Right class |
-|---|---|
-| Always "reply" | 7/25 |
-| Rules | 21/25 |
-| Claude Haiku, with the rules' floor | 21/25, then 22/25 |
-
-25 synthetic development conversations. The rules give the same answer every time; Claude was run twice, and
-both are shown. The labels were written by one model and
-checked by another. The set has been looked at since, so it is not held out. All 3 suspicious cases
-were missed by both. A held-out set exists. It has not been run. `inboxview eval` prints the rules'
-numbers, the intervals and every failure.
-
-## Try it
+You need Python 3.10 or newer and [pipx](https://pipx.pypa.io) or [uv](https://docs.astral.sh/uv/).
 
 ```
-pipx install "git+https://github.com/BDSchenck/inboxview.git@v0.1.0"
-inboxview --demo
-inboxview --demo --with-manager
+pipx install "git+https://github.com/BDSchenck/inboxview.git"
+# or
+uv tool install "git+https://github.com/BDSchenck/inboxview.git"
 ```
 
-The demo is offline. It needs no mailbox and no Claude. For your own mail, export some messages as
-`.eml` files into one folder, and give the folder and your address. A Maildir works too.
+Then try it. The demo is offline and needs no mailbox, account or API key:
 
 ```
-inboxview --mailbox PATH --me you@example.org
-inboxview explain c --mailbox PATH --me you@example.org
+inboxview --demo                  # print the readout once
+inboxview --demo --watch          # explore it: arrows select, Enter explains, q quits
+inboxview --demo --with-manager   # play the animation above
 ```
 
-Every command and option is in [docs/USAGE.md](docs/USAGE.md). Python 3.10 or newer; the only
-dependency is Rich.
+## Use it on your own mail
+
+**1. Put some mail in a folder.** inboxview reads a folder of `.eml` files, or a Maildir. It does not
+log in to your account. It reads up to 2,000 messages and 32 MB, so start with recent mail.
+
+- **One message at a time:** many mail programs can save or download a message as an `.eml` file.
+- **Many at once:** if your mail program exports an `.mbox` file, as Google Takeout does for a Gmail
+  label, this turns it into a folder called `mymail`:
+
+  ```
+  python -c "import mailbox, pathlib; box = mailbox.mbox('export.mbox'); out = pathlib.Path('mymail'); out.mkdir(); [(out / f'{i:06}.eml').write_bytes(box.get_bytes(k)) for i, k in enumerate(box.keys())]"
+  ```
+
+**2. Say where it is and who you are.** Use every address you receive mail at, separated by commas.
+
+```bash
+# Linux
+export INBOXVIEW_MAILBOX=~/mymail INBOXVIEW_ME=you@example.org
+```
+
+```powershell
+# Windows PowerShell
+$env:INBOXVIEW_MAILBOX = "$HOME\mymail"; $env:INBOXVIEW_ME = "you@example.org"
+```
+
+**3. Look.**
+
+```
+inboxview            # one look
+inboxview --watch    # full screen: arrows select, Enter explains, q quits
+```
+
+## Commands
+
+| Command | What it does | Uses Claude? |
+|---|---|:---:|
+| `inboxview` | Show who needs you and what was cleared | no |
+| `inboxview list` | One line per conversation | no |
+| `inboxview explain c` | Show why conversation `c` is where it is | no |
+| `inboxview done c` / `show c` | Overrule it: clear `c`, or bring it back | no |
+| `inboxview draft c --body "..."` | Write a reply in your words, as text | no |
+| `inboxview draft c` | Have Claude word the reply | yes |
+| `inboxview ask "..."` | Answer a question with checked quotes, or say it could not | yes |
+| `inboxview triage --backend claude` | Let Claude judge what only the rules have judged | yes |
+| `inboxview manager` | Open a Claude Code session beside the readout | yes |
+
+Commands marked "yes" need [Claude Code](https://claude.com/claude-code) installed and signed in. Every
+option is in [docs/USAGE.md](docs/USAGE.md).
 
 ## What it shows
 
@@ -53,46 +88,64 @@ dependency is Rich.
 - **CLEARED**: everything else, grouped by reason. Each row names who decided. Nothing is deleted.
 - **ACTIVITY** and **TODAY**: the latest decisions, and counts for the day.
 
-Each conversation keeps a letter. `explain c` shows the quoted words behind a decision, and `done c`
-and `show c` overrule it. `ask` answers from quoted messages, or says that it could not. `draft` writes a
-reply as text. Rules decide unless you ask for Claude.
+Each conversation keeps its own letter, so you can refer to it in a command.
 
 ## inboxmanager
 
-`inboxview manager` opens a Claude Code session in this terminal, with the readout beside it. You can
-name a person or a letter, as in "catch me up on Elena's message". It may run `inboxview list` and `inboxview explain LETTER` without
-asking, and Claude Code asks you before any other inboxview command. Claude Code also runs some
-read-only shell commands unasked. inboxmanager is experimental, and has
-not yet been tested by hand in an interactive session.
+`inboxview manager` starts a Claude Code session with a [brief](src/inboxview/INBOXMANAGER.md) on the
+tool. You can name a person or a letter, as in *"catch me up on Elena's message"*. It may run
+`inboxview list` and `inboxview explain LETTER` without asking, and Claude Code asks you before any
+other inboxview command. Claude Code also runs some read-only shell commands unasked. inboxmanager is
+experimental, and has not yet been tested by hand in an interactive session.
+
+## How it works
+
+```mermaid
+flowchart LR
+  M[".eml folder or Maildir"] --> P[Parse and thread]
+  P --> R[Rules]
+  R --> S[(Snapshot)]
+  R -. only if you ask .-> C[Your claude command]
+  C -. quotes checked in code .-> S
+  S --> T[Terminal readout]
+  S --> J["--json"]
+```
+
+- **Rules first.** Deterministic rules sort everything offline. Claude is optional.
+- **Claude has to show its evidence.** When it judges a conversation or answers a question, a quote that
+  is not in the mail is rejected by code. It cannot clear a direct question that the rules protect.
+- **It only reads.** inboxview has no code for sending mail, and never writes to your mailbox. A draft's
+  recipient comes from the headers, never from the model.
 
 ## Privacy
 
-inboxview runs on your machine, reads a local folder, and never sends mail. The rules and the demo are
-offline. `triage --backend claude` and `eval --backend claude`, `ask`, and `draft` without `--body` run
-your own `claude` command, which sends Anthropic message text, addresses, subjects and dates under your
-own account. `triage` sends the conversations that only the rules have judged, `ask` up to eight that
-match your words, `draft` the one you name, and `eval` only synthetic mail. `manager` sends what its
-commands print and what you type. Details: [what leaves your machine](docs/USAGE.md#what-leaves-your-machine)
-and [SECURITY.md](SECURITY.md).
+inboxview runs on your machine and never sends mail. The rules and the demo are offline.
+`triage --backend claude`, `eval --backend claude`, `ask`, `draft` without `--body`, and `manager` run your
+own `claude` command, which sends what they use to Anthropic under your own account. Exactly what each
+one sends: [what leaves your machine](docs/USAGE.md#what-leaves-your-machine). What to trust, and what
+not to: [SECURITY.md](SECURITY.md).
+
+## How accurate is it?
+
+On 25 made-up test conversations, the rules alone:
+
+- showed **10 of the 12** that needed a person, and missed 2;
+- cleared **11 of the 13** that didn't, and showed 2 for nothing;
+- flagged **0 of 3** suspicious messages. Don't rely on it to catch phishing.
+
+That is a small test set that was looked at during development, so it says little about your mail.
+`inboxview eval` reruns it. The method, the numbers with Claude and what they don't show are in
+[docs/EVALUATION.md](docs/EVALUATION.md).
 
 ## Limits
 
 - Alpha. Three model-run reviews each ended in "hold". Their reported blockers were then worked on.
   The fixes after the last review were not re-reviewed.
-- The held-out set was not run. The labels are models', and the numbers say little about your mail.
-- macOS is untested. The manager session was not tried by hand.
+- It reads English and plain text. HTML and attachments are not read.
 - A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.
 - `draft` will address it like any other sender. Check the address before you send.
-- From and Date headers are claims. The `suspicious` flag covers little: lookalikes of your own
-  domains, your own domain in the name of an outside sender, an internal sender with an outside
-  Reply-To, and some requests from or to an address that cannot be used safely. Mailing lists that
-  put your domain in the name are flagged too.
-- A strict parser refuses some sloppy but harmless From headers, and counts them.
-- `ask` is a word search and can miss. Finding nothing is not proof that there is nothing.
-- A quote proves that words are in a message, not what they mean. Claude can quote correctly and
-  still be wrong.
-- The rules know English request phrases and plain-text bodies. HTML and attachments are not read.
+- `ask` is a word search and can miss. A quote proves that words are in a message, not what they mean.
 - This is a new version of an earlier private tool by the same author. Most of it was written by
   Claude.
 
-All of them, with the detail: [docs/USAGE.md](docs/USAGE.md#limits).
+The full list: [docs/USAGE.md](docs/USAGE.md#limits). Licensed under the [MIT license](LICENSE).

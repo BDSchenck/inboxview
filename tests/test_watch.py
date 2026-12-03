@@ -397,6 +397,51 @@ def test_the_command_line_watches_the_mailbox(
     assert len(seen[0].entries) == len(SNAPSHOT.entries) and seen[0].generated_at > DEMO_NOW
 
 
+def test_the_demo_can_be_explored(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Snapshot] = []
+
+    def fake(console: Console, look: Callable[[], Shown], **more: Any) -> int:
+        seen.extend([look().snapshot, look().snapshot])
+        return 0
+
+    monkeypatch.setattr(cli, "run_watch", fake)
+    monkeypatch.setattr(Console, "is_terminal", True)
+    assert cli.main(["--demo", "--watch"]) == 0
+    assert seen[0] is seen[1] and seen[0].demo  # judged once, offline
+    assert [e.conversation.letter for e in seen[0].entries] == [
+        e.conversation.letter for e in SNAPSHOT.entries
+    ]
+
+
+@pytest.mark.parametrize("more", [("--json",), ("--with-manager",), ("explain", "c")])
+def test_the_demo_is_watched_alone(more: tuple[str, ...], capsys: Any) -> None:
+    assert cli.main(["--demo", "--watch", *more]) == 2
+
+
+def test_the_explored_demo_says_what_it_is_on_every_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    draws: list[Any] = []
+
+    def fake(console: Console, look: Callable[[], Shown], **more: Any) -> int:
+        draws.append(more["draw"])
+        return 0
+
+    monkeypatch.setattr(cli, "run_watch", fake)
+    monkeypatch.setattr(Console, "is_terminal", True)
+    assert cli.main(["--demo", "--watch"]) == 0
+    for width, height in ((156, 42), (77, 30), (45, 12)):
+        for view, label in (
+            (View(), True),
+            (View(hint=" "), True),
+            (View(keys=False), True),
+            (View(hint="could not read: x"), False),  # a hint takes its place
+        ):
+            console = Console(width=width, record=True, color_system=None)
+            console.print(draws[0](Shown(SNAPSHOT), view, width, height))
+            text = console.export_text()
+            assert ("scripted demo, invented mail" in text) is label, (width, view)
+            assert ("could not read: x" in text) is not label
+
+
 @pytest.mark.parametrize("more", [("--json",), ("--demo",), ("explain", "c")])
 def test_watch_goes_with_nothing_else(more: tuple[str, ...], capsys: Any) -> None:
     assert cli.main(["--watch", "--mailbox", "x", "--me", "a@b.example", *more]) == 2

@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 
 from inboxview.evaluate import evaluate_dev
+from inboxview.mail import MAX_FILES, MAX_TOTAL_BYTES
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = ("README.md", "docs/USAGE.md", "SECURITY.md")
+DOCUMENTS = ("README.md", "docs/USAGE.md", "docs/EVALUATION.md", "SECURITY.md")
 
 
 def read(name: str) -> str:
@@ -63,7 +64,13 @@ def test_every_relative_link_and_image_works_from_its_own_file(name: str) -> Non
 
 def test_the_documents_lead_to_each_other() -> None:
     readme = targets(read("README.md"))
-    for target in ("docs/demo.svg", "docs/screenshot.svg", "docs/USAGE.md", "SECURITY.md"):
+    for target in (
+        "docs/demo.svg",
+        "docs/screenshot.svg",
+        "docs/USAGE.md",
+        "docs/EVALUATION.md",
+        "SECURITY.md",
+    ):
         assert target in readme, target
     assert "../README.md" in targets(read("docs/USAGE.md"))
 
@@ -80,11 +87,14 @@ def test_the_readme_is_in_this_order() -> None:
         "Runs on Windows and Linux. Alpha; macOS is untested.",
         '<img src="docs/demo.svg" width="100%" alt="',
         "<sub>",
-        "\n## Results\n",
-        "\n## Try it\n",
+        "\n## Install\n",
+        "\n## Use it on your own mail\n",
+        "\n## Commands\n",
         "\n## What it shows\n",
         "\n## inboxmanager\n",
+        "\n## How it works\n",
         "\n## Privacy\n",
+        "\n## How accurate is it?\n",
         "\n## Limits\n",
     ]
     found = [text.find(each) for each in places]
@@ -104,23 +114,46 @@ def test_the_caption_says_what_is_simulated() -> None:
 
 
 def test_the_results_for_the_rules_are_what_eval_prints() -> None:
-    results, report = section("README.md", "Results"), evaluate_dev()
+    report = evaluate_dev()
+    results, readme = flat("docs/EVALUATION.md"), section("README.md", "How accurate is it?")
     rules = re.search(r"^class accuracy\s+[\d.]+ \((\d+/\d+)\)", report, re.M)
     always = re.search(r"^always “reply”\s+[\d.]+ \((\d+/\d+)\)", report, re.M)
     suspicious = re.search(r"suspicious  (\d+) labelled  missed (\d+)", report)
+    rows = re.findall(
+        r"^  (reply|decide|fyi|noise) +(\d+) +(\d+) +(\d+) +(\d+) +(\d+)$", report, re.M
+    )
     assert rules and always and suspicious
-    assert f'| Always "reply" | {always[1]} |' in results
-    assert f"| Rules | {rules[1]} |" in results
-    assert suspicious[1] == suspicious[2] == "3"
-    assert "All 3 suspicious cases were missed by both" in results
+    assert [row[0] for row in rows] == ["reply", "decide", "fyi", "noise"]
+    counts = {name: [int(n) for n in cells] for name, *cells in rows}
+    assert all(cells[4] == 0 for cells in counts.values())
+    for name, cells in counts.items():
+        assert re.search(rf"\| `{name}` \| [^|]+ \| [^|]+ \| {sum(cells)} \|", results), name
+    waiting = [a + b for a, b in zip(counts["reply"], counts["decide"], strict=True)]
+    clear = [a + b for a, b in zip(counts["fyi"], counts["noise"], strict=True)]
+    found, missed = sum(waiting[:2]), sum(waiting[2:])
+    extra, cleared = sum(clear[:2]), sum(clear[2:])
     for part in (
+        f"showed **{found} of the {found + missed}** that needed a person, and missed {missed}",
+        f"cleared **{cleared} of the {extra + cleared}** that didn't, and showed {extra} for nothing",
+        f"flagged **0 of {suspicious[1]}** suspicious messages",
+        "made-up test conversations",
+        "says little about your mail",
+    ):
+        assert part in readme, part
+    for part in (
+        f"| {found + missed} that need you | {found} right | {missed} missed |",
+        f"| {extra + cleared} that don't | {extra} shown for nothing | {cleared} right |",
+        f"| Calling everything `reply` | {always[1]} |",
+        f"| Rules | {rules[1]} |",
         "25 synthetic development conversations",
         "Claude was run twice, and both are shown",
         "written by one model and checked by another",
-        "looked at since, so it is not held out",
+        "looked at since the rules were written, so it is not held out",
         "A held-out set exists. It has not been run",
+        "All 3 suspicious cases were missed by both",
     ):
         assert part in results, part
+    assert suspicious[1] == suspicious[2] == "3"
 
 
 def test_the_limits_are_stated_plainly() -> None:
@@ -129,20 +162,21 @@ def test_the_limits_are_stated_plainly() -> None:
         "Alpha.",
         'Three model-run reviews each ended in "hold".',
         "The fixes after the last review were not re-reviewed.",
-        "The held-out set was not run.",
-        "macOS is untested.",
-        "The manager session was not tried by hand.",
-        "A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`.",
+        "A lookalike of anyone else's domain, such as a supplier's, is not marked `suspicious`",
         "`draft` will address it like any other sender.",
-        "A strict parser refuses some sloppy but harmless From headers",
         "`ask` is a word search and can miss",
-        "The labels are models'",
         "an earlier private tool by the same author",
         "Most of it was written by Claude",
         "A quote proves that words are in a message, not what they mean.",
     ):
         assert part in limits, part
-    assert "Riley" not in read("README.md") + read("docs/USAGE.md")
+    assert "macOS is untested" in flat("README.md")
+    assert "refused whole, and counted" in section("docs/USAGE.md", "Limits")
+    assert "Riley" not in "".join(read(name) for name in DOCUMENTS)
+
+
+def test_the_mailbox_limits_in_the_readme_are_the_real_ones() -> None:
+    assert f"{MAX_FILES:,} messages and {MAX_TOTAL_BYTES // 1024**2} MB" in flat("README.md")
 
 
 def test_the_privacy_paragraph_says_which_commands_send_mail_to_claude() -> None:

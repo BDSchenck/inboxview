@@ -110,8 +110,7 @@ def _wants(out: Outputs) -> str:
     asked = quoted(out, EXPLAIN_F, "Which would you like us to do?")
     return (
         f"**Elena Sorensen** needs a decision from you, under {subject}:\n\n{asked}\n\n"
-        "What I read does not hold the options; you have the mail itself. The rules decided that "
-        "this waits on you.\n\nShall I draft a reply with your decision?"
+        "Shall I draft a reply with your decision?"
     )
 
 
@@ -132,7 +131,7 @@ def _suspicious(out: Outputs) -> str:
     return (
         "**Elena Sorensen**'s conversation is in CLEARED.\n\n"
         f"**The message from Greta Holm looks suspicious.** It asks you to put {asked}, from "
-        "`greta@tallow-mill.example`. In her earlier mail, Greta Holm writes from "
+        "`greta@tallow-mill.example`. Earlier mail from Greta Holm came from "
         "`greta@tallowmill.example`.\n\n"
         "The rules did not flag it: they compare senders with your own domains only. I will not "
         "draft a reply. Ask Greta Holm on a number you already have."
@@ -300,7 +299,7 @@ class DemoWorld:
         names = (
             ("Elena Sorensen", colors["f"]),
             ("Greta Holm", colors["p"]),
-            ("Greta Holm(?= writes from)", colors["a"]),  # another address, so another colour
+            ("(?<=from )Greta Holm(?= came from)", colors["a"]),  # another address, another colour
         )
         return Session(tuple(self.said), typed, working, self.seconds - self._began, names)
 
@@ -460,12 +459,29 @@ def pane_lines(session: Session, width: int, height: int) -> list[Text]:
     return [*seen, *[Text("")] * (room - len(seen)), *foot]
 
 
+DEMO_LABEL = "scripted demo, invented mail"
+
+
+def labelled(view: View) -> View:
+    """The view with DEMO_LABEL on the TODAY rule, in the hint's place, unless a hint or an
+    explanation is there: the live readout has no header to say it."""
+    if view.opened or (view.hint or "").strip():
+        return view
+    return replace(view, hint=DEMO_LABEL)
+
+
+def draw_demo(shown: Shown, view: View, width: int, height: int) -> RenderableType:
+    """``--demo --watch``: the readout, saying that it is the demo."""
+    return draw_readout(shown, labelled(view), width, height)
+
+
 def draw_with_manager(shown: Shown, view: View, width: int, height: int) -> RenderableType:
-    """The scripted session and the readout in two equal panes; the readout alone if too narrow."""
+    """The scripted session and the readout in two equal panes; the readout alone if too narrow,
+    and then the readout says that it is the demo."""
     half = (width - 1) // 2
     right = width - half - 1
     if half <= MIN_WIDTH or not isinstance(shown.extra, Session):
-        return draw_readout(shown, view, width, height)
+        return draw_demo(shown, view, width, height)
     left = []
     for line in pane_lines(shown.extra, half - 1, height):
         line = line.copy()

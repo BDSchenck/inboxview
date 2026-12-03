@@ -23,9 +23,10 @@ to you, so anybody can write to the model.
 - `inboxview manager` is an ordinary Claude Code session with one tool, the shell. It reads text written
   by strangers. `list` and `explain LETTER` are allowed in advance. Claude Code asks before other
   commands, except some read-only shell commands, which it runs unasked. What you approve, runs.
-- Text in mail is marked as data for the model, and the model can still be talked into things. It can
-  sort a conversation wrongly, quote correctly and conclude wrongly, or word a draft badly. Claude can
-  clear a conversation that the rules do not protect. Read a draft before you send it.
+- Marking mail as data does not make Claude immune to it. A message written to mislead may still get a
+  conversation put in the wrong section, a correct quote read the wrong way, or a reply worded badly.
+  Any conversation the rules do not protect is one that Claude may move to CLEARED. Read every draft
+  yourself before sending it.
 - From and Reply-To headers are claims, and nothing here verifies them. The `suspicious` mark covers
   lookalikes of your own domains, your own domain in the name of an outside sender, an inside sender
   with an outside Reply-To, and some requests from or to an address that cannot be used safely.

@@ -40,9 +40,7 @@ def copies(recorded: tuple[Path, Path], tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_a_recording_passes_its_own_check(recorded: tuple[Path, Path]) -> None:
-    # The live readout no longer says DEMO, the session beside it says "scripted demo". This can go
-    # once the recorder's own list does not ask for DEMO.
-    problems = [p for p in recorder.check(*recorded) if "'DEMO'" not in p]
+    problems = recorder.check(*recorded)
     assert problems == []
     assert recorded[0].stat().st_size <= 1_500_000
 

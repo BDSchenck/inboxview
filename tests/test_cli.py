@@ -239,6 +239,7 @@ def test_error_text_cannot_reach_the_terminal_raw(backstage: Backstage, run: Run
         ("eval", "--json"),
         ("list", "c", *BOX),
         ("list", "--watch", *BOX),
+        ("--demo", "--watch", "--json"),
         ("triage", "--backend", "nonsense", *BOX),
         ("--backend", "rules", *BOX),
     ],

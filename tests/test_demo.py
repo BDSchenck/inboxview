@@ -163,7 +163,7 @@ def test_the_letter_comes_from_list_and_the_address_from_explain(world: DemoWorl
     last = world.outputs[demo.EXPLAIN_F].rstrip().splitlines()[-1]
     words = shlex.split(demo.DRAFT)
     assert last == f"a draft would go to: {words[words.index('--for') + 1]}"
-    earlier = world.said[-1].text.partition("In her earlier mail, Greta Holm writes from ")[2]
+    earlier = world.said[-1].text.partition("Earlier mail from Greta Holm came from ")[2]
     (trusted,) = [row for row in greta if row[0] == "a"]
     assert earlier.startswith("`greta@tallowmill.example`")
     assert "<greta@tallowmill.example>" in trusted

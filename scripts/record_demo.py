@@ -68,7 +68,7 @@ STORY = (
     "inboxview explain p",
     "looks suspicious",
 )
-STILL = ("DEMO", "scripted demo", "NEEDS YOU", "CLEARED", "ACTIVITY", "TODAY", "looks suspicious")
+STILL = ("scripted demo", "NEEDS YOU", "CLEARED", "ACTIVITY", "TODAY", "looks suspicious")
 FONTS = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace"
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "docs"
 # Rich's SVG colours on a pitch-black terminal.
@@ -266,10 +266,10 @@ def check(demo: Path, still: Path) -> list[str]:
             problems.append(f"{demo.name} shows {phrase!r} too early")
         else:
             last = first
-    for label in ("DEMO", "scripted demo"):  # in every frame, so no pause looks like the real thing
-        lacking = sum(label not in shown for shown in frames)
-        if lacking:
-            problems.append(f"{demo.name} lacks {label!r} in {lacking} frames")
+    # In every frame, so that no pause looks like the real thing.
+    lacking = sum("scripted demo" not in shown for shown in frames)
+    if lacking:
+        problems.append(f"{demo.name} lacks 'scripted demo' in {lacking} frames")
     seen = html.unescape(still.read_text(encoding="utf-8")).replace(" ", " ")
     problems += [f"{still.name} does not show {word!r}" for word in STILL if word not in seen]
     return problems

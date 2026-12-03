@@ -21,7 +21,7 @@ from inboxview import __version__
 from inboxview.app import build_snapshot, triage
 from inboxview.ask import NO_PROOF, UNCHECKED, NoSearchableWords, answer, listed
 from inboxview.claude import DEFAULT_MODEL, ClaudeBackend, ModelBackend
-from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, materialize_dev, play
+from inboxview.demo import DEMO_NOW, DEMO_OWN, demo_snapshot, draw_demo, materialize_dev, play
 from inboxview.draft import DraftRefused, UnclearRecipient, destination, draft, outside, write_new
 from inboxview.evaluate import evaluate_dev, load_cases, report
 from inboxview.mail import CUT, NO_TEXT, PART_UNREAD, normalize_address
@@ -62,7 +62,7 @@ inboxview --mailbox PATH --me ADDRESS [--me ADDRESS ...] [--json | --watch]
        inboxview ask "QUESTION" [--backend claude|replay]
        inboxview draft LETTER [--for ADDRESS] [--body TEXT] [--out PATH] [--backend claude|replay]
        inboxview manager [--no-split]
-       inboxview --demo [--with-manager | --json]
+       inboxview --demo [--with-manager | --json | --watch]
        inboxview eval [--backend rules|claude|replay]
        with --backend claude|replay: [--model M] [--recordings PATH]"""
 
@@ -331,8 +331,8 @@ def _run(
         parser.error("--demo takes no command, mailbox or address")
     if args.json and command not in ("triage", "list"):
         parser.error("--json goes with the readout, triage, list and --demo")
-    if args.watch and (words or args.demo or args.json):
-        parser.error("--watch goes with the readout alone")
+    if args.watch and (words or args.json or args.with_manager):
+        parser.error("--watch goes with the readout or --demo alone")
     if args.with_manager and (not args.demo or args.json):
         parser.error("--with-manager goes with --demo, and not with --json")
     if args.no_split and command != "manager":
@@ -370,6 +370,11 @@ def _run(
     joined = ""  # which conversation the one asked for is part of now
     if args.demo:
         snapshot = demo_snapshot()
+        if args.watch:
+            screen = Console(markup=False, highlight=False, emoji=False)
+            if not screen.is_terminal:
+                return _error("--watch needs an interactive terminal", 2)
+            return run_watch(screen, lambda: Shown(snapshot), draw=draw_demo)
     else:
         mailbox = args.mailbox or os.environ.get("INBOXVIEW_MAILBOX", "").strip()
         listed = args.me or os.environ.get("INBOXVIEW_ME", "").split(",")
@@ -381,6 +386,12 @@ def _run(
         except ValueError as error:
             parser.error(f"not a usable --me address: {safe(str(error))}")
         root = Path(mailbox).expanduser().absolute()
+        if root.is_file():
+            return _error(
+                "the mailbox is a file, and must be a folder of .eml files or a Maildir. "
+                "For an .mbox export, see 'Use it on your own mail' in the README",
+                1,
+            )
         home = given.state_home or _state_home()
         if args.state_dir:
             home = Path(args.state_dir).expanduser().absolute()

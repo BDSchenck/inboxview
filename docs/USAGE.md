@@ -18,7 +18,8 @@ inboxview manager                                 a Claude Code session beside t
 inboxview eval [--backend rules|claude|replay]    results on the synthetic mailbox
 inboxview --json                                  the whole snapshot
 inboxview --watch                                 full screen: arrows select, Enter explains, q quits
-inboxview --demo [--with-manager | --json]        a synthetic mailbox, offline
+inboxview --demo [--with-manager | --json | --watch]
+                                                  a synthetic mailbox, offline
 ```
 
 Every command except `--demo` and `eval` takes `--mailbox` and one or more `--me`. To leave them
