@@ -52,11 +52,11 @@ def test_the_committed_files_pass_too() -> None:
     assert recorder.check(*files) == []
 
 
-def test_the_loop_opens_with_two_still_seconds_and_lasts_about_twenty() -> None:
+def test_the_loop_opens_with_two_still_seconds_and_lasts_about_twenty_four() -> None:
     times = recorder.frame_times()
     assert times[0] == 0.0 and len(times) == len(set(times))
     assert recorder.START_HOLD + times[1] == 2.0
-    assert math.isclose(recorder.START_HOLD + recorder.LOOP_SECONDS, 20, abs_tol=1)
+    assert math.isclose(recorder.START_HOLD + recorder.LOOP_SECONDS, 24, abs_tol=1)
     assert recorder.SNAPSHOT_TIME in times
 
 
@@ -64,6 +64,8 @@ def test_the_loop_opens_with_two_still_seconds_and_lasts_about_twenty() -> None:
     ("old", "new", "problem"),
     [
         ("looks&#160;suspicious", "looks&#160;fine", "never shows 'looks suspicious'"),
+        ('fill="#303030"', 'fill="#000000"', "never shows '[selected ● f  Elena Sorensen'"),
+        ("asks&#160;for&#160;a&#160;decision", "asks", "never shows 'because Elena Sorensen asks"),
         ("scripted&#160;demo", "scripted&#160;show", "lacks 'scripted demo'"),
         ('width="1920"', 'width="1280"', "is not sized"),
         ("</svg>", '<image href="https://elsewhere.example/x"/></svg>', "external or active"),
@@ -105,3 +107,23 @@ def test_the_background_is_pitch_black(recorded: tuple[Path, Path]) -> None:
     for path in recorded:
         found = re.search(recorder.BACKING, path.read_text(encoding="utf-8"))
         assert found is not None and 'fill="#000000"' in found.group(0)
+
+
+def test_the_story_opens_elenas_message_then_closes_it_before_the_prompt(
+    recorded: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frames = recorder._frames(recorded[0])
+    highlighted, opened = recorder.ELENA_HIGHLIGHTED, recorder.ELENA_OPENED
+    first = [
+        next(i for i, f in enumerate(frames) if highlighted in f),
+        next(i for i, f in enumerate(frames) if opened in f),
+        next(i for i, f in enumerate(frames) if "catch me up on Elena" in f),
+    ]
+    assert first == sorted(first) and highlighted not in frames[first[1]]
+    closed = [i for i in range(first[1], first[2]) if highlighted in frames[i]]
+    assert closed and not any(opened in frames[i] for i in closed)
+    # And the check sees a message that is never closed.
+    kept = frames[: first[1]] + [f"{f} {opened}" for f in frames[first[1] :]]
+    monkeypatch.setattr(recorder, "_frames", lambda path: kept)
+    problems = recorder.check(*recorded)
+    assert problems == [f"demo.svg never shows {highlighted!r}"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
@@ -24,6 +25,7 @@ from inboxview.model import (
     Today,
 )
 from inboxview.render import (
+    NAME,
     format_age,
     list_lines,
     render_explanation,
@@ -492,3 +494,76 @@ def test_a_refused_from_is_shown_without_escapes() -> None:
         "Osei, Nadia <x@other.example>"
     )
     assert who_from("", None) == "unknown sender"
+
+
+# --------------------------------------------------------------------------- one cyan for people
+
+
+def cyan(renderable: RenderableType, width: int) -> tuple[list[str], set[str]]:
+    """The runs of text drawn in the names' cyan, and every foreground colour drawn at all."""
+    console = Console(
+        file=StringIO(), width=width, force_terminal=True, color_system="truecolor", no_color=False
+    )
+    runs: list[str] = []
+    colours: set[str] = set()
+    for segment in console.render(renderable):
+        color = segment.style.color if segment.style else None
+        if color is None or not segment.text.strip():
+            continue
+        colours.add(color.name)
+        if color.name == NAME:
+            runs.append(segment.text.strip())
+    return runs, colours
+
+
+NAMES = ["Nadia Osei", "Tomas Lindqvist", "山田 花子", "Paperlane Accounts"]
+NAMES += ["Ines Calder", "Ravi Menon", "Pulp Weekly", "Boxmakers Forum", "Courier Desk"]
+
+
+@pytest.mark.parametrize("width", [40, 60, 100])
+def test_every_name_in_the_readout_is_the_one_cyan_and_so_is_its_dot(width: int) -> None:
+    for renderable in (
+        render_snapshot(SNAPSHOT, width=width),
+        render_layout(SNAPSHOT, width=width, height=60, selected="ca"),
+    ):
+        runs, colours = cyan(renderable, width)
+        assert runs.count("●") == 4
+        names = [run.removesuffix("…") for run in runs if run != "●"]
+        assert len(names) >= 4
+        assert all(any(full.startswith(n) or n.startswith(full) for full in NAMES) for n in names)
+        # No colour per person: the names' cyan, and the yellows of asks and warnings.
+        assert colours <= {NAME, "yellow"}, colours
+    if width >= 100:
+        runs, _ = cyan(render_snapshot(SNAPSHOT, width=width), width)
+        assert {"Ines Calder", "Ravi Menon", "Courier Desk"} <= set(runs)  # cleared rows too
+
+
+def test_every_name_in_an_explanation_is_cyan() -> None:
+    shown = replace(ENTRIES[0], decision=replace(ENTRIES[0].decision, actor="claude"))
+    runs, colours = cyan(render_explanation(shown, width=100), 100)
+    # The From line, the reason, the rules' reason and the evidence's line.
+    assert runs == ["Nadia Osei"] * 4 and colours <= {NAME, "yellow"}
+
+
+def test_a_name_is_cyan_only_as_a_word() -> None:
+    shown = entry("a", "reply", "question", message("re", "Hi", "Can you?", H), "Can you?")
+    console = Console(file=StringIO(), width=100, force_terminal=True, color_system="truecolor")
+    segments = list(console.render(render_explanation(shown, width=100)))
+    after = [
+        following.text[:1]
+        for segment, following in zip(segments, segments[1:], strict=False)
+        if segment.style and segment.style.color and segment.style.color.name == NAME
+    ]
+    # "re" is the sender, and in "reply" and "addressed" it is only letters.
+    assert after and not any(char.isalnum() for char in after), after
+    assert "no later reply from you" in explain(shown, 100)
+
+
+def test_no_color_takes_out_the_cyan_and_keeps_the_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    out = StringIO()
+    console = Console(file=out, width=100, force_terminal=True, color_system="truecolor")
+    console.print(render_snapshot(SNAPSHOT, width=100))
+    console.print(render_explanation(ENTRIES[0], width=100))
+    assert "Nadia Osei" in out.getvalue() and "Tomas Lindqvist" in out.getvalue()
+    assert not re.search(r"\x1b\[[0-9;]*(?:38|48);", out.getvalue())

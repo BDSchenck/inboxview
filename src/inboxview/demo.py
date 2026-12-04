@@ -16,13 +16,13 @@ import re
 import shlex
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import TracebackType
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, cast
 
 from rich.console import Console, Group, RenderableType
 from rich.padding import Padding
@@ -30,10 +30,12 @@ from rich.table import Table
 from rich.text import Text
 
 from inboxview.app import build_snapshot
+from inboxview.keys import Key
 from inboxview.model import Snapshot
-from inboxview.render import MIN_WIDTH, entry_color, safe
+from inboxview.render import MIN_WIDTH, safe
+from inboxview.render import NAME as CYAN
 from inboxview.rules import RulesBackend
-from inboxview.watch import Shown, View, draw_readout, run_watch
+from inboxview.watch import BACK, Shown, View, draw_readout, press, run_watch
 
 DEMO_NOW = datetime(2026, 1, 15, 16, tzinfo=timezone.utc)
 DEMO_OWN = frozenset({"rowan@paperlane.example", "rowan.marsh@paperlane.example"})
@@ -140,41 +142,50 @@ def _suspicious(out: Outputs) -> str:
 
 class Step(NamedTuple):
     at: float
-    does: Literal["send", "ask", "start", "run", "reply"]
+    does: Literal["key", "send", "ask", "start", "run", "reply"]
     text: str = ""
     reply: Callable[[Outputs], str] | None = None
 
 
-# Claude Code asks the owner before draft and done, as `inboxview manager` starts it; not before
-# list and explain.
+# First the owner looks, as anyone does in the readout: the arrow keys move the highlight down over
+# the rows and back to Elena Sorensen's, Enter opens it, and Escape closes it again. Then Claude
+# Code asks the owner before draft and done, as `inboxview manager` starts it; not before list and
+# explain.
 STEPS = (
-    Step(1.2, "send", PROMPT_1),
-    Step(1.5, "start", LIST),
-    Step(2.0, "run", LIST),
-    Step(2.2, "start", EXPLAIN_F),
-    Step(2.7, "run", EXPLAIN_F),
-    Step(3.1, "reply", reply=_wants),
-    Step(6.9, "send", PROMPT_2),
-    Step(7.1, "start", EXPLAIN_F),
-    Step(7.4, "run", EXPLAIN_F),
-    Step(7.6, "ask", DRAFT),
-    Step(8.5, "run", DRAFT),
-    Step(8.9, "reply", reply=_drafted),
-    Step(12.2, "send", PROMPT_3),
-    Step(12.5, "ask", DONE),
-    Step(13.2, "run", DONE),
-    Step(13.4, "start", LIST),
-    Step(13.8, "run", LIST),
-    Step(14.0, "start", EXPLAIN_P),
-    Step(14.5, "run", EXPLAIN_P),
-    Step(15.1, "reply", reply=_suspicious),
+    Step(0.5, "key", "down"),
+    Step(0.8, "key", "down"),
+    Step(1.1, "key", "down"),
+    Step(1.4, "key", "up"),
+    Step(1.7, "key", "up"),
+    Step(2.1, "key", "enter"),
+    Step(4.6, "key", "escape"),
+    Step(5.6, "send", PROMPT_1),
+    Step(5.9, "start", LIST),
+    Step(6.4, "run", LIST),
+    Step(6.6, "start", EXPLAIN_F),
+    Step(7.1, "run", EXPLAIN_F),
+    Step(7.5, "reply", reply=_wants),
+    Step(11.3, "send", PROMPT_2),
+    Step(11.5, "start", EXPLAIN_F),
+    Step(11.8, "run", EXPLAIN_F),
+    Step(12.0, "ask", DRAFT),
+    Step(12.9, "run", DRAFT),
+    Step(13.3, "reply", reply=_drafted),
+    Step(16.6, "send", PROMPT_3),
+    Step(16.9, "ask", DONE),
+    Step(17.6, "run", DONE),
+    Step(17.8, "start", LIST),
+    Step(18.2, "run", LIST),
+    Step(18.4, "start", EXPLAIN_P),
+    Step(18.9, "run", EXPLAIN_P),
+    Step(19.5, "reply", reply=_suspicious),
 )
 # The owner types each prompt into the input box: (start, text, seconds).
-TYPING = ((0.5, PROMPT_1, 0.6), (6.1, PROMPT_2, 0.7), (11.0, PROMPT_3, 1.1))
-LOOP_SECONDS = 18.5
-# The screen is still this long before the script's clock starts, and typing begins at 0.5 s.
+TYPING = ((4.9, PROMPT_1, 0.6), (10.5, PROMPT_2, 0.7), (15.4, PROMPT_3, 1.1))
+LOOP_SECONDS = 22.9
+# The screen is still this long before the script's clock starts, and the first key is at 0.5 s.
 START_HOLD = 1.5
-SNAPSHOT_TIME = 15.1
+SNAPSHOT_TIME = 19.5
 
 
 @dataclass(frozen=True)
@@ -192,7 +203,7 @@ class Session:
     typed: str = ""
     working: bool = False
     elapsed: float = 0.0  # seconds since it started working, for the spinner
-    names: tuple[tuple[str, str], ...] = ()  # patterns of people, with their readout colours
+    view: View = field(default_factory=View)  # what the owner's keys have done to the readout
 
 
 class DemoWorld:
@@ -229,6 +240,7 @@ class DemoWorld:
         self._played = 0
         self._began = 0.0
         self._cached: tuple[int, int, Snapshot] | None = None
+        self.view = View()
         self.snapshot()
 
     def advance_to(self, seconds: float) -> None:
@@ -244,7 +256,9 @@ class DemoWorld:
         return DEMO_NOW + timedelta(seconds=int(self.seconds))
 
     def _play(self, step: Step) -> None:
-        if step.does == "send":
+        if step.does == "key":  # the real key handling of --watch
+            press(cast(Key, step.text), self.view, self.snapshot())
+        elif step.does == "send":
             self._began = step.at
             self.said.append(Said("prompt", step.text))
         elif step.does == "ask":
@@ -293,15 +307,8 @@ class DemoWorld:
                 typed = text[: round(len(text) * min((self.seconds - start) / seconds, 1.0))]
         last = self.said[-1] if self.said else None
         working = last is not None and last.kind != "reply" and last.state != "asking"
-        colors = {
-            e.conversation.letter: entry_color(e) for e in self.snapshot().entries
-        }  # the people the script names, as the readout colours them
-        names = (
-            ("Elena Sorensen", colors["f"]),
-            ("Greta Holm", colors["p"]),
-            ("(?<=from )Greta Holm(?= came from)", colors["a"]),  # another address, another colour
-        )
-        return Session(tuple(self.said), typed, working, self.seconds - self._began, names)
+        began = self.seconds - self._began
+        return Session(tuple(self.said), typed, working, began, replace(self.view))
 
 
 # --------------------------------------------------------------------------- the session's pane
@@ -314,7 +321,8 @@ ACCENT = "#d97757"  # the spinner
 BAND = "#ffffff on #373737"  # a sent prompt
 TYPED, GREY, THINKING = "#ffffff", "#999999", "#d7af5f"
 CODE = "#b1b9f9"  # `inline code`, and the highlighted answer
-COLOR = "#22d3ee"  # the session's own colour
+COLOR = CYAN  # the session's own colour, which every person's name has too
+PEOPLE = ("Elena Sorensen", "Greta Holm")  # the people the replies name
 GLYPHS = "✢✶✻✽"
 WINDOW, BASE = 1_000_000, 46_000  # context, a demo setting as the model and effort are
 _MARKUP = re.compile(r"\*\*(.+?)\*\*|`([^`]+)`")
@@ -327,8 +335,8 @@ def _wrap(text: str, width: int, first: str = "", rest: str = "") -> list[Text]:
     return [Text(first if i == 0 else rest) + line for i, line in enumerate(lines)]
 
 
-def _reply(text: str, names: tuple[tuple[str, str], ...], width: int) -> list[Text]:
-    """A reply with ``**bold**``, ```code``` and people in their colours."""
+def _reply(text: str, width: int) -> list[Text]:
+    """A reply with ``**bold**``, ```code``` and people's names in cyan."""
     lines: list[Text] = []
     for raw in text.split("\n"):
         styled, last = Text(), 0
@@ -342,8 +350,8 @@ def _reply(text: str, names: tuple[tuple[str, str], ...], width: int) -> list[Te
                 styled.append(match[2])
             last = match.end()
         styled.append(raw[last:])
-        for name, color in names:
-            styled.highlight_regex(rf"(?<!\w){name}(?!\w)", color)
+        for name in PEOPLE:
+            styled.highlight_regex(rf"(?<!\w){name}(?!\w)", CYAN)
         for start, end in code:  # last, so a name inside `code` stays blue
             styled.stylize(CODE, start, end)
         for line in styled.wrap(_WRAPPER, max(width - 2, 10)) or [Text("")]:
@@ -436,7 +444,7 @@ def pane_lines(session: Session, width: int, height: int) -> list[Text]:
                 body.append(Text(line.plain.ljust(width), style=BAND))
             body.append(Text(""))
         else:
-            body += _reply(said.text, session.names, width)
+            body += _reply(said.text, width)
     if session.working:
         body += [_spinner(session.elapsed, width), Text("")]
     typed = _wrap(session.typed, width - 1, "❯ ", "  ")
@@ -463,16 +471,22 @@ DEMO_LABEL = "scripted demo, invented mail"
 
 
 def labelled(view: View) -> View:
-    """The view with DEMO_LABEL on the TODAY rule, in the hint's place, unless a hint or an
-    explanation is there: the live readout has no header to say it."""
-    if view.opened or (view.hint or "").strip():
+    """The view with DEMO_LABEL on the TODAY rule, in the hint's place, unless a hint is there; and
+    before the keys under an open explanation, whatever it says: the live readout has no header to
+    say it."""
+    if view.opened:
+        return replace(view, hint=f"{DEMO_LABEL} · {(view.hint or '').strip() or BACK}")
+    if (view.hint or "").strip():
         return view
     return replace(view, hint=DEMO_LABEL)
 
 
 def draw_demo(shown: Shown, view: View, width: int, height: int) -> RenderableType:
     """``--demo --watch``: the readout, saying that it is the demo."""
-    return draw_readout(shown, labelled(view), width, height)
+    drawn = labelled(view)
+    readout = draw_readout(shown, drawn, width, height)
+    view.top = drawn.top  # as far as the explanation can scroll
+    return readout
 
 
 def draw_with_manager(shown: Shown, view: View, width: int, height: int) -> RenderableType:
@@ -480,6 +494,9 @@ def draw_with_manager(shown: Shown, view: View, width: int, height: int) -> Rend
     and then the readout says that it is the demo."""
     half = (width - 1) // 2
     right = width - half - 1
+    if isinstance(shown.extra, Session):  # the script's keys, not the viewer's
+        played = shown.extra.view
+        view = replace(view, selected=played.selected, opened=played.opened, top=played.top)
     if half <= MIN_WIDTH or not isinstance(shown.extra, Session):
         return draw_demo(shown, view, width, height)
     left = []

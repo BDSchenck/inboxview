@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-import zlib
 from datetime import datetime, timezone
 
 from rich.console import Group, RenderableType
@@ -25,8 +24,9 @@ MIN_WIDTH = 40
 
 DIM = "dim"
 WARN = "bold yellow"
+# Every person's name, and inboxmanager's: one cyan for all. The letter and the name tell rows apart.
+NAME = "#22d3ee"
 
-_COLORS = "#ef4444 #60a5fa #4ade80 #facc15 #c084fc #fb923c #f472b6 #22d3ee".split()
 _REASONS = {
     "answered": "you answered",
     "automatic": "automatic mail",
@@ -125,14 +125,14 @@ def _who(message: Message) -> str:
     return shown if plain else safe(message.sender)
 
 
-def _color(message: Message) -> str:
-    key = message.sender or message.from_header
-    return _COLORS[zlib.crc32(key.encode("utf-8", "replace")) % len(_COLORS)]
-
-
-def entry_color(entry: Entry) -> str:
-    """The colour the readout gives the person a conversation is with."""
-    return _color(_subject_of(entry))
+def _named(value: str, name: str, style: str = "") -> Text:
+    """``value`` in ``style``, with each ``name`` in it, as a word, in the names' cyan."""
+    line = Text()
+    parts = re.split(rf"(?<!\w){re.escape(name)}(?!\w)", value) if name else [value]
+    for i, part in enumerate(parts):
+        line.append(Text(name, style=NAME) if i else Text())
+        line.append(part, style=style)
+    return line
 
 
 def _title(entry: Entry) -> str:
@@ -227,14 +227,14 @@ class _Renderer:
         lines: list[Text] = []
         for entry in self.waiting:
             about, request = _subject_of(entry), _request(entry)
-            color, flagged = _color(about), entry.decision.suspicious
+            flagged = entry.decision.suspicious
             first = Text.assemble(
-                ("● ", color), _cell(entry.conversation.letter, self.letters, "bold"), "  "
+                ("● ", NAME), _cell(entry.conversation.letter, self.letters, "bold"), "  "
             )
             marker = "! " if self.width < NARROW and flagged else ""
             first.append(marker, style=WARN)
             kind = entry.decision.kind
-            first.append_text(_cell(_who(about), who_width - len(marker), f"bold {color}"))
+            first.append_text(_cell(_who(about), who_width - len(marker), f"bold {NAME}"))
             first.append("  ")
             first.append_text(_cell(kind, 6, "bold" if kind == "decide" else ""))
             first.append(f"  {format_age(about.sent_at, self.now).rjust(4)}", style=DIM)
@@ -276,7 +276,7 @@ class _Renderer:
         about = _subject_of(entry)
         row = Text.assemble("  ", _cell(entry.conversation.letter, self.letters), "  ")
         if self.width >= WIDE:
-            row.append_text(_cell(_who(about), 22, _color(about)))
+            row.append_text(_cell(_who(about), 22, NAME))
             row.append("  ")
         row.append_text(_cell(entry.decision.actor, 6, DIM))
         row.append("  ")
@@ -530,13 +530,17 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
     """Why one conversation is where it is: prose first, then every quote in full."""
     decision, baseline = entry.decision, entry.baseline
     about = _winner(entry, decision)
+    sender = safe(about.from_header) or "unknown sender"
     lines = [
         Text.assemble(
             (entry.conversation.letter, "bold"), "  ", safe(about.subject) or "(no subject)"
         ),
-        Text(f"from {safe(about.from_header) or 'unknown sender'}", style=DIM),
+        _named(f"from {sender}", _who(about), DIM),
         Text(""),
-        Text.assemble((decision.kind, "bold"), f", because {_because(entry, decision)}."),
+        Text.assemble(
+            (decision.kind, "bold"),
+            _named(f", because {_because(entry, decision)}.", _who(about)),
+        ),
     ]
     if decision.actor == "user":
         lines.append(
@@ -546,7 +550,8 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
         by = f"Decided by {_ACTORS[decision.actor]} ({_reason(decision.reason)})."
         lines.append(Text(by, style=DIM))
     if decision.actor != "rules":
-        lines.append(Text(f"The rules say {baseline.kind}, because {_because(entry, baseline)}."))
+        says = f"The rules say {baseline.kind}, because {_because(entry, baseline)}."
+        lines.append(_named(says, _who(_winner(entry, baseline))))
     if decision.suspicious:
         lines.append(Text("Suspicious: it could be posing as something it is not.", style=WARN))
     if decision.protected:
@@ -557,8 +562,14 @@ def render_explanation(entry: Entry, *, width: int) -> RenderableType:
         sent = message.sent_at
         when = f"{sent.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC" if sent else "undated"
         field = evidence.field.replace("_header", "").replace("_", "-")
-        where = f"  ·  {field}  ·  {_who(message)}  ·  {when}  ·  {message.id[-64:][:12]}"
-        lines.append(Text.assemble((_reason(evidence.rule), "bold"), (where, DIM)))
+        lines.append(
+            Text.assemble(
+                (_reason(evidence.rule), "bold"),
+                (f"  ·  {field}  ·  ", DIM),
+                (_who(message), NAME),
+                (f"  ·  {when}  ·  {message.id[-64:][:12]}", DIM),
+            )
+        )
         lines.append(Text(f"  “{safe(evidence.quote)}”", style="yellow"))
     if not decision.evidence:
         lines.append(Text("no quoted evidence", style=DIM))

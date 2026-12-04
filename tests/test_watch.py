@@ -442,6 +442,31 @@ def test_the_explored_demo_says_what_it_is_on_every_screen(monkeypatch: pytest.M
             assert ("could not read: x" in text) is not label
 
 
+def test_the_explored_demo_says_what_it_is_with_a_message_open_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    draws: list[Any] = []
+    monkeypatch.setattr(cli, "run_watch", lambda *a, **more: draws.append(more["draw"]) or 0)
+    monkeypatch.setattr(Console, "is_terminal", True)
+    assert cli.main(["--demo", "--watch"]) == 0
+    chosen = reading_order(SNAPSHOT)[0]
+    for width, height in ((156, 42), (77, 30), (45, 12), (40, 8)):
+        for hint in (None, " ", "could not read: x"):
+            view = View(selected=chosen, opened=True, hint=hint)
+            out = Console(file=io.StringIO(), width=width, record=True, color_system=None)
+            out.print(draws[0](Shown(SNAPSHOT), view, width, height))
+            lines = out.export_text().splitlines()
+            assert "because" in "\n".join(lines) and len(lines) == height
+            assert lines[-1].startswith("scripted demo, invented mail"), (width, hint)
+            if width >= 77:  # and after it, what there is to say
+                said = "could not read: x" if hint and hint.strip() else watch.BACK
+                assert lines[-1].endswith(said)
+    # Scrolling still stops at the end of the explanation.
+    view = View(selected=chosen, opened=True, top=999)
+    draws[0](Shown(SNAPSHOT), view, 77, 8)
+    assert 0 < view.top < 999
+
+
 @pytest.mark.parametrize("more", [("--json",), ("--demo",), ("explain", "c")])
 def test_watch_goes_with_nothing_else(more: tuple[str, ...], capsys: Any) -> None:
     assert cli.main(["--watch", "--mailbox", "x", "--me", "a@b.example", *more]) == 2

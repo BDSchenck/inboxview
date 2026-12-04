@@ -18,6 +18,7 @@ from rich.console import Console
 from inboxview import cli, demo, evaluate
 from inboxview.demo import LOOP_SECONDS, START_HOLD, STEPS, TYPING, DemoWorld, pane_lines
 from inboxview.model import WAITING, Snapshot
+from inboxview.render import NAME
 from inboxview.rules import RulesBackend
 from inboxview.watch import Shown, View
 
@@ -36,14 +37,57 @@ def frame(world: DemoWorld, width: int = 156, height: int = 42) -> list[str]:
     return capture.get().splitlines()
 
 
-def test_two_still_seconds_then_about_twenty_in_all(world: DemoWorld) -> None:
-    assert START_HOLD + TYPING[0][0] == 2.0
-    assert 19 <= START_HOLD + LOOP_SECONDS <= 21
+def test_two_still_seconds_then_about_twenty_four_in_all(world: DemoWorld) -> None:
+    assert START_HOLD + STEPS[0].at == 2.0
+    assert 23 <= START_HOLD + LOOP_SECONDS <= 25
     before = frame(world)
-    world.advance_to(TYPING[0][0])
+    world.advance_to(STEPS[0].at - 0.01)
     assert frame(world) == before
     times = [s.at for s in STEPS]
     assert times == sorted(times) and times[-1] < LOOP_SECONDS
+
+
+def right_half(lines: list[str]) -> list[str]:
+    return [line[79:].rstrip() for line in lines]
+
+
+def test_first_the_owner_opens_elenas_message_with_the_keys_of_watch(
+    world: DemoWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pressed: list[str] = []
+    real = demo.press
+
+    def spy(key: Any, view: View, snapshot: Snapshot) -> None:
+        pressed.append(key)
+        real(key, view, snapshot)
+
+    monkeypatch.setattr(demo, "press", spy)
+    letters = {e.conversation.id: e.conversation.letter for e in world.snapshot().entries}
+    idle = frame(world)[:]
+    keys = [s for s in STEPS if s.does == "key"]
+    assert keys[-1].at < TYPING[0][0] and STEPS[len(keys)].does == "send"
+    seen = []
+    for step in keys:
+        world.advance_to(step.at)
+        view = world.session().view
+        seen.append((letters.get(view.selected or ""), view.opened))
+        lines = frame(world)
+        # Nothing but the readout moves: no caption of the keys, and the session sits idle.
+        assert [line[:77] for line in lines] == [line[:77] for line in idle]
+        assert world.said == [] and world.session().typed == ""
+        if view.opened:
+            whole = Console(file=io.StringIO(), width=77, height=42, legacy_windows=False)
+            with whole.capture() as capture:
+                shown = View(selected=view.selected, opened=True)
+                whole.print(demo.draw_readout(Shown(world.snapshot()), shown, 77, 42))
+            assert right_half(lines) == [line.rstrip() for line in capture.get().splitlines()]
+            assert "“Which would you like us to do?”" in "\n".join(lines)
+    assert pressed == [s.text for s in keys] == ["down"] * 3 + ["up"] * 2 + ["enter", "escape"]
+    assert seen == [("f", False), ("b", False), ("p", False), ("b", False), ("f", False)] + [
+        ("f", True),
+        ("f", False),
+    ]
+    assert 2.3 <= keys[-1].at - keys[-2].at <= 2.8  # long enough to read
 
 
 def test_prompts_are_typed_before_they_are_sent() -> None:
@@ -178,26 +222,21 @@ def test_a_reply_stays_whole_on_the_screen_until_the_next_prompt(world: DemoWorl
         for at in (step.at, end - 0.01):
             world.advance_to(at)
             shown = {line[:76].rstrip() for line in frame(world)}
-            reply = demo._reply(world.said[-1].text, (), 76)
+            reply = demo._reply(world.said[-1].text, 76)
             assert {line.plain.rstrip() for line in reply} <= shown
 
 
-def test_the_people_named_have_their_colours_in_the_readout(world: DemoWorld) -> None:
+def test_every_person_named_is_in_inboxmanagers_cyan(world: DemoWorld) -> None:
     world.advance_to(LOOP_SECONDS)
-    colors = {e.conversation.letter: demo.entry_color(e) for e in world.snapshot().entries}
-    assert colors["a"] != colors["p"]  # two addresses, one name
     painted = []
     for said in world.said:
         if said.kind == "reply":
-            for line in demo._reply(said.text, world.session().names, 400):
+            for line in demo._reply(said.text, 400):
                 for found in re.finditer("Elena Sorensen|Greta Holm", line.plain):
                     over = [s for s in line.spans if s.start <= found.start() < s.end]
-                    style = [str(s.style) for s in over if "#" in str(s.style)]
-                    painted.append((found[0], style[-1]))
-    elena, greta = ("Elena Sorensen", colors["f"]), "Greta Holm"
-    assert [p for p in painted if p == elena] == [p for p in painted if p[0] == "Elena Sorensen"]
-    assert elena in painted
-    assert [c for name, c in painted if name == greta] == [colors[each] for each in "pap"]
+                    painted.append([str(s.style) for s in over if "#" in str(s.style)][-1])
+    assert len(painted) >= 6 and set(painted) == {demo.COLOR} == {NAME}
+    assert not hasattr(demo.Session(), "names")
 
 
 def test_the_draft_is_shown_whole_and_not_sent(world: DemoWorld) -> None:
@@ -252,12 +291,15 @@ def test_the_readme_states_that_limit_in_one_line() -> None:
     assert limit in readme.read_text(encoding="utf-8").splitlines()
 
 
-def test_the_session_is_labelled_as_scripted_and_nothing_as_live(world: DemoWorld) -> None:
-    screens = ["\n".join(frame(world))]
+@pytest.mark.parametrize("width", [156, 81, 60])
+def test_the_session_is_labelled_as_scripted_and_nothing_as_live(
+    world: DemoWorld, width: int
+) -> None:
+    screens = ["\n".join(frame(world, width))]
     assert "scripted demo" in screens[0]
-    for step in STEPS:
+    for step in STEPS:  # the readout alone too, with Elena's message open
         world.advance_to(step.at)
-        screens.append("\n".join(frame(world)))
+        screens.append("\n".join(frame(world, width)))
     for screen in screens:
         assert "scripted demo" in screen and not re.search(r"\blive\b", screen, re.IGNORECASE)
 
@@ -340,3 +382,19 @@ def test_on_a_terminal_it_plays(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_with_manager_goes_with_the_demo(argv: tuple[str, ...], capsys: Any) -> None:
     assert cli.main(list(argv)) == 2
+
+
+@pytest.mark.parametrize("width", [156, 60])
+def test_the_scripts_keys_are_drawn_whatever_the_viewer_presses(
+    world: DemoWorld, width: int
+) -> None:
+    world.advance_to(3.0)
+    assert world.session().view.opened
+    for viewer in (View(), View(hint=" "), View(selected=None, opened=False, top=5)):
+        out = Console(file=io.StringIO(), width=width, record=True, color_system=None)
+        out.print(
+            demo.draw_with_manager(Shown(world.snapshot(), world.session()), viewer, width, 42)
+        )
+        screen = out.export_text()
+        assert "because Elena Sorensen asks for a decision" in screen
+        assert "scripted demo" in screen

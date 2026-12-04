@@ -20,6 +20,7 @@ import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from pathlib import Path
 
 from rich.console import Console
@@ -34,12 +35,14 @@ from inboxview.demo import (
     DemoWorld,
     draw_with_manager,
 )
+from inboxview.render import SELECTED
 from inboxview.watch import Shown, View
 
 # Rich draws a cell 12.2 px wide and a row 24.4 px tall, plus window chrome, so 156 x 42 cells is
 # 1922 x 1075 px: the SVG is then pinned to exactly 1920 x 1080.
 WIDTH, HEIGHT = 156, 42
 SIZE = (1920, 1080)
+CELL = 12.2
 # Each frame stays up this long under the next one, so a late browser never shows an empty window.
 OVERLAP = 1.0
 TYPING_STEP = 0.125
@@ -50,9 +53,16 @@ TITLE = "inboxview --demo --with-manager"
 BACKING = r'<rect fill="#[0-9a-fA-F]{6}" stroke="rgba\(255,255,255,0\.35\)"[^>]*/>'
 # Everything Rich's export and combine() write; anything else is not expected in the file.
 TAGS = {"svg", "title", "style", "defs", "clipPath", "rect", "g", "circle", "text", "use"}
-# What must appear on screen, in this order.
-STORY = (
+# What must appear on screen, in this order. A pair is a frame that shows the first and not the
+# second: here, Elena Sorensen's row still highlighted once her message is closed.
+ELENA_HIGHLIGHTED = "[selected ● f  Elena Sorensen"
+ELENA_OPENED = "because Elena Sorensen asks for a decision"
+STORY: tuple[str | tuple[str, str], ...] = (
     "scripted demo",
+    ELENA_HIGHLIGHTED,
+    ELENA_OPENED,
+    "“Which would you like us to do?”",
+    (ELENA_HIGHLIGHTED, ELENA_OPENED),
     "catch me up on Elena's message",
     "inboxview list",
     "inboxview explain f",
@@ -72,12 +82,12 @@ STILL = ("scripted demo", "NEEDS YOU", "CLEARED", "ACTIVITY", "TODAY", "looks su
 FONTS = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace"
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "docs"
 # Rich's SVG colours on a pitch-black terminal.
-THEME = TerminalTheme(
-    (0, 0, 0),
-    tuple(SVG_EXPORT_THEME.foreground_color),
-    [tuple(SVG_EXPORT_THEME.ansi_colors[i]) for i in range(8)],
-    [tuple(SVG_EXPORT_THEME.ansi_colors[i]) for i in range(8, 16)],
-)
+_PALETTE = [
+    SVG_EXPORT_THEME.foreground_color,
+    *(SVG_EXPORT_THEME.ansi_colors[i] for i in range(16)),
+]
+_RGB = [(c.red, c.green, c.blue) for c in _PALETTE]
+THEME = TerminalTheme((0, 0, 0), _RGB[0], _RGB[1:9], _RGB[9:])
 
 
 def render_frames(times: list[float]) -> list[str]:
@@ -258,8 +268,12 @@ def check(demo: Path, still: Path) -> list[str]:
     frames, last = _frames(demo), 0
     if len(frames) != len(frame_times()):
         problems.append(f"{demo.name} has {len(frames)} frames, not {len(frame_times())}")
-    for phrase in STORY:
-        first = next((i for i, shown in enumerate(frames) if phrase in shown), None)
+    for item in STORY:
+        # A pair is looked for from the last phrase on, or it would be found earlier.
+        phrase, absent = item if isinstance(item, tuple) else (item, None)
+        start = last if absent is not None else 0
+        found = (i for i in range(start, len(frames)) if absent is None or absent not in frames[i])
+        first = next((i for i in found if phrase in frames[i]), None)
         if first is None:
             problems.append(f"{demo.name} never shows {phrase!r}")
         elif first < last:
@@ -306,19 +320,49 @@ def _check_file(path: Path, budget: int) -> list[str]:
 
 
 def _frames(path: Path) -> list[str]:
-    """Each animation frame's text, in order, with the rows it refers to."""
+    """Each animation frame's text, in order, row by row, with the rows it refers to; and after it,
+    ``[selected ...]`` with the text drawn on the readout's highlight, if any."""
     root = ET.fromstring(path.read_bytes())
     named = {el.get("id"): el for el in root.iter() if el.get("id")}
+    highlight = SELECTED.split()[-1]
 
-    def words(element: ET.Element) -> list[str]:
+    def texts(element: ET.Element) -> Iterator[tuple[float, float, float, str]]:
         if element.tag.endswith("}use"):
-            return words(named[(element.get("href") or "")[1:]])
-        if element.tag.endswith("}text"):
-            return ["".join(element.itertext()).replace("\u00a0", " ")]
-        return [word for child in element for word in words(child)]
+            yield from texts(named[(element.get("href") or "")[1:]])
+        elif element.tag.endswith("}text"):
+            words = "".join(element.itertext()).replace(" ", " ")
+            x, cells = float(element.get("x") or 0), float(element.get("textLength") or 0)
+            yield float(element.get("y") or 0), x, x + cells, words
+        else:
+            for child in element:
+                yield from texts(child)
 
-    found = [el for name, el in named.items() if (name or "").startswith("frame-")]
-    return [" ".join(words(el)) for el in found]
+    def shown(frame: ET.Element) -> str:
+        rows: dict[float, list[tuple[float, float, str]]] = {}
+        marked: dict[float, list[tuple[float, float, str]]] = {}
+        boxes = [
+            [float(el.get(k) or 0) for k in ("x", "y", "width", "height")]
+            for el in frame.iter()
+            if el.tag.endswith("}rect") and el.get("fill") == highlight
+        ]
+        for y, x, end, words in texts(frame):
+            rows.setdefault(y, []).append((x, end, words))
+            if any(bx <= x < bx + bw and by < y <= by + bh for bx, by, bw, bh in boxes):
+                marked.setdefault(y, []).append((x, end, words))
+        text = " ".join(_row(row) for _, row in sorted(rows.items()))
+        lit = " ".join(_row(row) for _, row in sorted(marked.items()))
+        return f"{text} [selected {lit}]" if marked else text
+
+    return [shown(el) for name, el in named.items() if (name or "").startswith("frame-")]
+
+
+def _row(texts: list[tuple[float, float, str]]) -> str:
+    """Pieces of one row as the screen shows them: Rich writes no text for a run of spaces."""
+    line, end = "", None
+    for x, stop, words in sorted(texts):
+        line += " " * (round((x - end) / CELL) if end is not None else 0) + words
+        end = stop
+    return line
 
 
 def main(argv: list[str] | None = None) -> int:

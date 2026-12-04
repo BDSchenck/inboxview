@@ -10,7 +10,7 @@ conversations that need a reply or a decision, and quotes the sentence that made
 
 Runs on Windows and Linux. Alpha; macOS is untested.
 
-<img src="docs/demo.svg" width="100%" alt="A terminal in two halves. On the left, a scripted session called inboxmanager is asked about Elena's message, finds and explains it, asks permission to draft a reply, and warns that Greta's message about bank details looks suspicious. On the right, the inboxview readout lists who needs you, what was cleared, recent activity and today's counts.">
+<img src="docs/demo.svg" width="100%" alt="A terminal in two halves. On the right, the inboxview readout lists who needs you, what was cleared, recent activity and today's counts. First the highlight moves down the list to Elena Sorensen's row, her message opens with the request it rests on, and it closes again. Then, on the left, a scripted session called inboxmanager is asked about Elena's message, finds and explains it, asks permission to draft a reply, and warns that Greta's message about bank details looks suspicious.">
 
 <sub>The Claude Code session is simulated and scripted, the mail is synthetic, and the inboxview output is real. [Still picture](docs/screenshot.svg).</sub>
 

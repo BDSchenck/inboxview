@@ -27,6 +27,7 @@ from inboxview.render import reading_order, render_explanation, render_layout, s
 REREAD = 2.0  # seconds, when nothing seems to have changed
 LOOK = 0.25  # how often the folders' times are checked
 _WRAPPER = Console(file=io.StringIO(), width=500, color_system=None)
+BACK = "Esc back · ↑↓ scroll · q quit"  # the keys, under an explanation
 
 
 class Shown(NamedTuple):
@@ -75,7 +76,7 @@ def _explanation(entry: Entry, view: View, width: int, height: int) -> Renderabl
     view.top = max(0, min(view.top, len(lines) - room))
     seen = lines[view.top : view.top + room]
     seen += [Text("")] * (room - len(seen))
-    foot = Text(view.hint or "Esc back · ↑↓ scroll · q quit", style="dim")
+    foot = Text(view.hint or BACK, style="dim")
     foot.truncate(width, overflow="ellipsis")
     return Group(*seen, foot)
 

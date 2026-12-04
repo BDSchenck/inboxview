@@ -109,7 +109,8 @@ def test_the_caption_says_what_is_simulated() -> None:
     alt = re.search(r'<img src="docs/demo.svg"[^>]*alt="([^"]+)"', read("README.md"))
     assert alt is not None and len(alt[1].split()) >= 15
     assert not re.search(r"\bconversations? [a-z]{1,2}\b", alt[1])  # people, as in the demo
-    for part in ("Elena's message", "Greta's message about bank details", "suspicious"):
+    parts = ("her message opens", "Elena's message", "Greta's message about bank details")
+    for part in (*parts, "suspicious"):
         assert part in alt[1], part
 
 
